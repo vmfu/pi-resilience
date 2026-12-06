@@ -182,6 +182,7 @@ assert(!criticGate(null, stamp, false).block, "gate: the switch disables it");
 const parsed = parseCritic("FINDING|overclaim|said 15/15, the table shows 14|fix the table" + NLx + "VERDICT|ok");
 assert(parsed.verdict === "not_ok" && parsed.findings.length === 1, "protocol: findings force not_ok even with VERDICT ok");
 assert(parseCritic("all good" + NLx + "VERDICT|ok").verdict === "ok", "protocol: plain ok");
+assert(parseCritic("could not check H2 live" + NLx + "VERDICT|ok").notes[0] === "could not check H2 live", "protocol: the critic notes pass through");
 branch = [{ type: "message", message: { role: "user", content: "please continue" } }, { type: "message", message: { role: "user", content: "/goal Execute the plan F:/x/plan.md to 3/3" } }];
 const gc = goalContext(branch);
 assert(gc.planPath === "F:/x/plan.md" && gc.objective.startsWith("/goal"), "goal context: the objective and its plan from the last /goal message");

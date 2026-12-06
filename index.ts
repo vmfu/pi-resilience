@@ -233,15 +233,17 @@ async function loadDelegationEvents(): Promise<DelegationEvents> {
 	return delegationEvents;
 }
 const CRITIC_AGENT = "critic";
-export function parseCritic(text: string): { verdict: "ok" | "not_ok"; findings: CriticFinding[] } {
+export function parseCritic(text: string): { verdict: "ok" | "not_ok"; findings: CriticFinding[]; notes: string[] } {
 	const findings: CriticFinding[] = [];
+	const notes: string[] = [];
 	let verdict: "ok" | "not_ok" = "not_ok";
 	for (const line of text.split(NL)) {
 		const f = /^FINDING[|]([^|]+)[|](.+)$/.exec(line.trim());
 		if (f) findings.push({ kind: f[1].trim(), text: f[2].trim() });
 		if (/^VERDICT[|]ok\b/.test(line.trim())) verdict = "ok";
+		else if (line.trim() && !f) notes.push(line.trim());
 	}
-	return { verdict: findings.length && verdict === "ok" ? "not_ok" : verdict, findings };
+	return { verdict: findings.length && verdict === "ok" ? "not_ok" : verdict, findings, notes };
 }
 function runGit(cwd: string, args: string[]): string | null {
 	try {
@@ -307,7 +309,7 @@ async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string
 			writeVerdict(verdict);
 			const usage = response.usage;
 			const meta = `${response.status} · ${usage?.turns ?? "?"} turns · ${usage?.toolCalls ?? "?"} tool calls · ${((usage?.input ?? 0) + (usage?.output ?? 0)).toLocaleString("en-US")} tokens · ${Math.round((Date.now() - started) / 1000)} s`;
-			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: every row of the evidence table held"] : []), "", meta].join(NL), verdict });
+			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: the critic approved this plan state"] : []), ...parsed.notes.map((n) => `- critic: ${n}`), "", meta].join(NL), verdict });
 		});
 		pi.events.emit(events.REQUEST, request);
 	});
