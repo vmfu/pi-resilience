@@ -159,6 +159,15 @@ assert((await waitWakes(3)) === 3, `periodic guard: three wakes while the goal d
 branch = [{ type: "custom", customType: "goal-state", data: { goal: { status: "active", updatedAt: 8 } } }];
 await sleep(1500);
 assert(wakes() === 3 && !stateNow().pendingGuard, `periodic guard: silent and cleared once the goal moved (${wakes()} wakes, guard ${stateNow().pendingGuard ? "kept" : "cleared"})`);
+// Queued command: a file in the agent dir is sent as the user's message once the agent settles, once, and is removed.
+const queued = join(testAgentDir, "queued-command.txt");
+writeFileSync(queued, "/resilience resume");
+calls.length = 0;
+await fire("agent_settled", { aborted: false }, ctx);
+assert(calls.some((c) => c[0] === "sendUserMessage" && c[1] === "/resilience resume") && !existsSync(queued), "queued command: sent after the settle and removed");
+calls.length = 0;
+await fire("agent_settled", { aborted: false }, ctx);
+assert(!calls.some((c) => c[0] === "sendUserMessage"), "queued command: nothing is sent twice");
 console.log(`elapsed ${Math.round((Date.now() - started) / 1000)} s`);
 console.log("resilience.log:", readFileSync(join(testAgentDir, "resilience.log"), "utf-8").trim().split("\n").map((l) => l.slice(24)).join(" | "));
 rmSync(outDir, { recursive: true, force: true });

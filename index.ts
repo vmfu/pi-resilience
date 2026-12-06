@@ -10,7 +10,7 @@
  *          before pi started. Feeding is deduplicated and rate limited: at most one triggered turn per FLOOD_MS,
  *          the rest is delivered at the end of the current turn.
  */
-import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -152,6 +152,8 @@ export const LADDER: number[] = [1 / 15, 3 / 15, 8 / 15, 1].map((k) => Math.max(
 /** A usage limit is retried at this step (20 minutes by default) or at the reset time the provider names. */
 export const LIMIT_STEP_MS = Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(RETRY_MS * 4 / 3));
 const fmtPeriod = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} мин` : ms < 1000 ? `${ms} мс` : `${Math.round(ms / 1000)} с`);
+/** A command queued for the moment the agent settles: the file is sent as the user's message once and removed. */
+const queuedCommandFile = (): string => join(agentDir(), "queued-command.txt");
 const logLine = (text: string): void => {
 	try {
 		appendFileSync(join(agentDir(), "resilience.log"), `${new Date().toISOString()} ${text}\n`, "utf-8");
@@ -438,6 +440,20 @@ export default function (pi: ExtensionAPI): void {
 			pi.sendUserMessage("/resilience-reload", { expandPromptTemplates: true });
 		} catch {
 			/* stale pi object */
+		}
+	});
+	pi.on("agent_settled", () => {
+		// A queued command (the agent's own /goal start, a note left by the operator) goes out after the agent settles, once.
+		try {
+			const file = queuedCommandFile();
+			if (!existsSync(file)) return;
+			const content = readFileSync(file, "utf-8").trim();
+			if (!content) return;
+			pi.sendUserMessage(content, { expandPromptTemplates: true });
+			rmSync(file, { force: true });
+			logLine(`queued command sent: ${content.slice(0, 120)}`);
+		} catch {
+			/* stale pi object or unreadable file: the file stays for the next settle */
 		}
 	});
 

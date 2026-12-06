@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2 - 2026-12-07
+
+- Queued command: `<agent-dir>/queued-command.txt` is sent as the user's message after the agent settles — once; the file is removed after a successful send, so the agent can start a `/goal` for itself or the operator can leave a command.
+- `test/goal-guard.test.mjs`: the queued command is sent once and the file is gone; a second settle sends nothing.
 ## 0.2.1 - 2026-12-07
 
 - Periodic continuation without surrender: the attempt caps (4 for transient errors, 12 for a usage limit) are gone. After the backoff ladder (1, 3, 8, 15 minutes) the same period repeats until the connection returns (`PI_RESILIENCE_RETRY_MS`, default 15 minutes); a usage limit is retried every 20 minutes or at the reset time the provider names. The ladder and the step scale with the period, so tests run in seconds.
