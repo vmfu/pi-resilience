@@ -64,10 +64,12 @@ assert(lastGoalState([{ type: "custom", customType: "goal-state", data: { goal: 
 assert(lastGoalState([]) === null, "empty branch reads as none");
 
 const handlers = {};
+const commands = {};
 const calls = [];
 const pi = new Proxy({}, {
 	get: (_target, key) => (...args) => {
 		if (key === "on") (handlers[args[0]] ??= []).push(args[1]);
+		if (key === "registerCommand") commands[args[0]] = args[1];
 		if (key === "sendUserMessage" || key === "sendMessage") calls.push([key, args[0]]);
 		return undefined;
 	},
@@ -75,6 +77,10 @@ const pi = new Proxy({}, {
 mod.default(pi);
 let branch = [];
 const ctx = { sessionManager: { getBranch: () => branch }, ui: { notify() {} } };
+// The status text names the periods and goes to the log as well: a headless run leaves a readable trace.
+const notes = [];
+await commands["resilience"].handler("resume", { ui: { notify: (text) => notes.push(String(text)) }, sessionManager: { getBranch: () => branch } });
+assert(/повтор без сдачи: лестница .+ затем каждые .+, лимит — каждые .+/.test(notes.at(-1) ?? ""), `status names the periods: ${notes.at(-1)}`);
 writeFileSync(join(testAgentDir, "load-issues.json"), JSON.stringify({ ts: new Date().toISOString(), errors: [], warnings: [] }));
 // Several handlers may listen to one event (resurrection and self-service reload both sit on agent_settled): fire them all.
 const fire = async (name, ...args) => {

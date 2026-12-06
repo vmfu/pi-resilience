@@ -496,7 +496,9 @@ export default function (pi: ExtensionAPI): void {
 		if (args.trim() === "resume") {
 			const p = state.pendingResume;
 			const g = state.pendingGuard;
-			notify(ctx, (p ? `resilience: продолжение назначено на ${new Date(p.at).toTimeString().slice(0, 5)} (${p.kind}, попытка ${p.attempts}); /resilience resume cancel — отменить` : "resilience: ничего не запланировано") + (g ? `; страховка цели на ${new Date(g.at).toTimeString().slice(0, 5)} (${g.kind}${g.wakes ? `, будила ${g.wakes} раз` : ""})` : "") + `; повтор без сдачи: лестница ${LADDER.map(fmtPeriod).join("/")} затем каждые ${fmtPeriod(RETRY_MS)}, лимит — каждые ${fmtPeriod(LIMIT_STEP_MS)}`);
+			const status = (p ? `resilience: продолжение назначено на ${new Date(p.at).toTimeString().slice(0, 5)} (${p.kind}, попытка ${p.attempts}); /resilience resume cancel — отменить` : "resilience: ничего не запланировано") + (g ? `; страховка цели на ${new Date(g.at).toTimeString().slice(0, 5)} (${g.kind}${g.wakes ? `, будила ${g.wakes} раз` : ""})` : "") + `; повтор без сдачи: лестница ${LADDER.map(fmtPeriod).join("/")} затем каждые ${fmtPeriod(RETRY_MS)}, лимит — каждые ${fmtPeriod(LIMIT_STEP_MS)}`;
+			logLine(`status: ${status}`);
+			notify(ctx, status);
 			return;
 		}
 		if (args.trim() === "crash-test") {
@@ -510,6 +512,7 @@ export default function (pi: ExtensionAPI): void {
 		const lines = [`resilience: lastCrashFed=${state.lastCrashFed ?? "-"} · suppressed=${state.suppressed} · supervisor=${process.env.PI_SUPERVISED === "1" ? "on" : "off"} · повтор без сдачи: лестница ${LADDER.map(fmtPeriod).join("/")} затем каждые ${fmtPeriod(RETRY_MS)}, лимит — каждые ${fmtPeriod(LIMIT_STEP_MS)}`];
 		if (!records.length) lines.push("crashes.json: no records");
 		for (const r of records) lines.push(`${r.timestamp} ${r.kind ?? "?"} notified=${r.notified ?? "-"} [${r.cwd ?? "?"}] ${String(r.message ?? "").slice(0, 140)}`);
+		logLine(`status: ${lines.join(" | ")}`);
 		notify(ctx, lines.join("\n"));
 	};
 	pi.registerCommand("crashes", { description: "Crash records pi kept (last 5) and the resilience state", handler: report });
