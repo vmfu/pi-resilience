@@ -518,3 +518,5 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerCommand("crashes", { description: "Crash records pi kept (last 5) and the resilience state", handler: report });
 	pi.registerCommand("resilience", { description: "Resilience state and feeds. `crash-test` crashes pi on purpose in 3 s to exercise the supervisor and the crash feed", handler: report });
 }
+
+// Type-check: npm install && npx tsc -p tsconfig.json (devDependencies pin the types pi 1.7.0 ships).
