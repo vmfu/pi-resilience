@@ -569,7 +569,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "critic",
 		label: "Critic",
-		description: "One bounded review of the plan and its evidence table by the `critic` subagent (glm-5.3-flash, at most 20 tool calls): every row against the real state, findings as `kind: text`, then VERDICT ok or not_ok. goal_complete stays blocked until this tool records ok for the current plan state; call it once more after fixing. Switch: /resilience critic on|off.",
+		description: "One bounded review of the plan and its evidence table by the `critic` subagent (glm-5.4 in a fresh context, at most 20 tool calls): every row against the real state, findings as `kind: text`, then VERDICT ok or not_ok. goal_complete stays blocked until this tool records ok for the current plan state; call it once more after fixing. Switch: /resilience critic on|off.",
 		promptSnippet: "Bounded plan review before goal_complete",
 		promptGuidelines: ["Call critic before goal_complete: the gate stays shut without a fresh ok verdict; fix what it finds, call it once more, and if the same finding repeats call goal_wait with the question for the operator."],
 		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })) }),
