@@ -151,7 +151,7 @@ export const RETRY_MS = Number(process.env.PI_RESILIENCE_RETRY_MS) || 15 * 60_00
 export const LADDER: number[] = [1 / 15, 3 / 15, 8 / 15, 1].map((k) => Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(k * RETRY_MS)));
 /** A usage limit is retried at this step (20 minutes by default) or at the reset time the provider names. */
 export const LIMIT_STEP_MS = Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(RETRY_MS * 4 / 3));
-const fmtPeriod = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} мин` : `${Math.round(ms / 1000)} с`);
+const fmtPeriod = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} мин` : ms < 1000 ? `${ms} мс` : `${Math.round(ms / 1000)} с`);
 const logLine = (text: string): void => {
 	try {
 		appendFileSync(join(agentDir(), "resilience.log"), `${new Date().toISOString()} ${text}\n`, "utf-8");
