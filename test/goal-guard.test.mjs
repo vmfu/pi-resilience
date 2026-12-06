@@ -21,6 +21,7 @@ const TSC = process.env.PI_TSC || (globalTsc && existsSync(globalTsc) ? globalTs
 const testAgentDir = mkdtempSync(join(tmpdir(), "resilience-test-"));
 process.env.PI_CODING_AGENT_DIR = testAgentDir;
 process.env.PI_RESILIENCE_GUARD_MARGIN_MS = "300";
+process.env.PI_RESILIENCE_RETRY_MS = "200"; // a short steady period scales the ladder and the limit step down
 // The compiled module imports `typebox` at runtime: compile next to a node_modules that has it.
 const outDir = join(extensionsDir, "pi-lsp-client", ".resilience-test-out");
 rmSync(outDir, { recursive: true, force: true });
@@ -114,6 +115,44 @@ branch = [{ type: "custom", customType: "goal-state", data: { goal: null } }];
 await fire("agent_settled", { aborted: false }, ctx);
 st = stateNow();
 assert(st.pendingResume && st.pendingResume.kind === "transient", "no goal: resilience schedules its own resume");
+// Case 4: no surrender. Failed turns in a row keep scheduling; after the ladder the steady period repeats and nothing is given up.
+calls.length = 0;
+branch = [{ type: "custom", customType: "goal-state", data: { goal: null } }];
+const transient = () => ({ messages: [{ role: "assistant", stopReason: "error", errorMessage: "Connection error.: read ECONNRESET" }] });
+const resumes = () => calls.filter((c) => c[0] === "sendMessage" && c[1]?.customType === "resume");
+const waitResumes = async (n) => {
+	const until = Date.now() + 6000;
+	while (Date.now() < until && resumes().length < n) await sleep(50);
+	return resumes().length;
+};
+let seen = 0;
+for (let i = 1; i <= 7; i++) {
+	await fire("agent_end", transient(), ctx);
+	await fire("agent_settled", { aborted: false }, ctx);
+	st = stateNow();
+	assert(st.pendingResume && st.pendingResume.attempts === i, `no surrender: attempt ${i} is scheduled (${st.pendingResume?.attempts})`);
+	seen = await waitResumes(i);
+	assert(seen === i, `no surrender: attempt ${i} fired (${seen} resumes so far)`);
+}
+assert(!calls.some((c) => c[0] === "sendMessage" && /исчерпано/.test(String(c[1]?.content ?? ""))), "no surrender: nothing is reported as exhausted");
+st = stateNow();
+assert(st.pendingResume.at - Date.now() <= 1500, `steady period: the next attempt is one steady step away (${st.pendingResume.at - Date.now()} ms)`);
+
+// Case 5: a waiting goal is woken at the steady period until it moves; then the guard clears itself and stays silent.
+calls.length = 0;
+await fire("agent_end", { messages: [{ role: "assistant", stopReason: "error", errorMessage: "Connection error.: getaddrinfo ENOTFOUND api.z.ai" }] }, ctx);
+branch = [{ type: "custom", customType: "goal-state", data: { goal: { status: "waiting", updatedAt: 7 } } }];
+await fire("agent_settled", { aborted: false }, ctx);
+const wakes = () => calls.filter((c) => c[0] === "sendUserMessage" && c[1] === "/goal resume").length;
+const waitWakes = async (n) => {
+	const until = Date.now() + 8000;
+	while (Date.now() < until && wakes() < n) await sleep(50);
+	return wakes();
+};
+assert((await waitWakes(3)) === 3, `periodic guard: three wakes while the goal does not move (${wakes()})`);
+branch = [{ type: "custom", customType: "goal-state", data: { goal: { status: "active", updatedAt: 8 } } }];
+await sleep(1500);
+assert(wakes() === 3 && !stateNow().pendingGuard, `periodic guard: silent and cleared once the goal moved (${wakes()} wakes, guard ${stateNow().pendingGuard ? "kept" : "cleared"})`);
 console.log(`elapsed ${Math.round((Date.now() - started) / 1000)} s`);
 console.log("resilience.log:", readFileSync(join(testAgentDir, "resilience.log"), "utf-8").trim().split("\n").map((l) => l.slice(24)).join(" | "));
 rmSync(outDir, { recursive: true, force: true });

@@ -41,6 +41,8 @@ interface Guard {
 	/** The goal-state the guard was set for: it only wakes a goal that has not moved since. */
 updatedAt: number;
 	status: string;
+	/** How many times the goal was woken already; the guard re-arms at the steady period until the goal moves. */
+	wakes?: number;
 }
 
 interface State {
@@ -143,6 +145,13 @@ export function decideResume(goal: { status: string } | null): "yield" | "own" {
 }
 /** How long past the earliest sensible resume time resilience waits before it wakes a goal that pi-goal did not resume; overridable for tests. */
 const GUARD_MARGIN_MS = Number(process.env.PI_RESILIENCE_GUARD_MARGIN_MS) || 30 * 60_000;
+/** The steady retry period once the backoff ladder is over: retries never stop, the connection may come back at any time; overridable for tests. */
+export const RETRY_MS = Number(process.env.PI_RESILIENCE_RETRY_MS) || 15 * 60_000;
+/** The ladder as fractions of the steady period: 1, 3, 8 and 15 minutes by default; a short test period scales it down. */
+export const LADDER: number[] = [1 / 15, 3 / 15, 8 / 15, 1].map((k) => Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(k * RETRY_MS)));
+/** A usage limit is retried at this step (20 minutes by default) or at the reset time the provider names. */
+export const LIMIT_STEP_MS = Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(RETRY_MS * 4 / 3));
+const fmtPeriod = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} мин` : `${Math.round(ms / 1000)} с`);
 const logLine = (text: string): void => {
 	try {
 		appendFileSync(join(agentDir(), "resilience.log"), `${new Date().toISOString()} ${text}\n`, "utf-8");
@@ -301,9 +310,10 @@ export default function (pi: ExtensionAPI): void {
 			} catch {
 				/* stale pi object */
 			}
-			persistGuard(null);
+			// A wake that works moves the goal (pi-goal rewrites its state) and the next check ends the guard; a goal that stays put is woken again at the steady period.
+			scheduleGuard({ ...guard, at: Date.now() + RETRY_MS, wakes: (guard.wakes ?? 0) + 1 });
 		}, wait);
-		notify(currentCtx, `resilience: ход оборвался (${guard.kind}); цель ${guard.status} — восстановление ведёт pi-goal, страховка на ${new Date(guard.at).toTimeString().slice(0, 5)}`, "warning");
+		notify(currentCtx, `resilience: ход оборвался (${guard.kind}); цель ${guard.status} — восстановление ведёт pi-goal, страховка на ${new Date(guard.at).toTimeString().slice(0, 5)}, далее каждые ${fmtPeriod(RETRY_MS)} пока цель не сдвинется`, "warning");
 	};
 
 	/** A 429 with a reset time is the long case; timeouts, 5xx and name-resolution failures are the short case;
@@ -326,10 +336,10 @@ export default function (pi: ExtensionAPI): void {
 			const parts = start >= 0 ? message.slice(start + marker.length, start + marker.length + 19).split(/[- :]/).map(Number) : [];
 			// The provider prints the reset time in its own zone (UTC+8); a wrong guess only costs an extra 20-minute wait.
 			const parsed = parts.length >= 6 && parts.every(Number.isFinite) ? Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3] - 8, parts[4], parts[5]) : NaN;
-			return { kind: "limit", firstAt: Number.isFinite(parsed) ? Math.max(parsed, Date.now()) + 60_000 : Date.now() + 10 * 60_000 };
+			return { kind: "limit", firstAt: Number.isFinite(parsed) ? Math.max(parsed, Date.now()) + Math.min(60_000, RETRY_MS) : Date.now() + Math.round(LIMIT_STEP_MS / 2) };
 		}
 		if (FATAL_MARKERS.some((t) => lower.includes(t))) return { kind: "none", firstAt: 0 };
-		return TRANSIENT_MARKERS.some((t) => lower.includes(t)) ? { kind: "transient", firstAt: Date.now() + 60_000 } : { kind: "none", firstAt: 0 };
+		return TRANSIENT_MARKERS.some((t) => lower.includes(t)) ? { kind: "transient", firstAt: Date.now() + LADDER[0] } : { kind: "none", firstAt: 0 };
 	};
 
 	const scheduleResume = (pending: PendingResume): void => {
@@ -384,14 +394,14 @@ export default function (pi: ExtensionAPI): void {
 		const signature = `${kind}|${error.message.slice(0, 160)}`;
 		const previous = state.pendingResume?.signature === signature ? state.pendingResume : null;
 		const attempts = (previous?.attempts ?? 0) + 1;
-		const cap = kind === "limit" ? 12 : 4;
-		if (attempts > cap) {
-			feed({ source: "provider", title: `Авто-продолжение исчерпано (${attempts - 1} попыток): ${error.message.slice(0, 120)}`, errors: true, body: error.message.slice(0, 1500) });
-			persistResume(null);
-			return;
+		if (attempts === LADDER.length + 1) {
+			// The ladder is over: the same period repeats until the connection returns. Nothing is given up.
+			const period = kind === "limit" ? LIMIT_STEP_MS : RETRY_MS;
+			logLine(`resume: ladder over after ${attempts - 1} attempts (${kind}); continuing every ${period} ms`);
+			notify(currentCtx, `resilience: лестница попыток пройдена (${attempts - 1}); продолжаю каждые ${fmtPeriod(period)} до восстановления соединения`, "info");
 		}
-		const stepMs = kind === "limit" ? 20 * 60_000 : [60_000, 180_000, 480_000, 900_000][Math.min(attempts - 1, 3)];
-		const at = previous ? Math.max(previous.at + stepMs, Date.now() + 30_000) : firstAt;
+		const stepMs = kind === "limit" ? LIMIT_STEP_MS : LADDER[Math.min(attempts - 1, LADDER.length - 1)] ?? RETRY_MS;
+		const at = previous ? Math.max(previous.at + stepMs, Date.now() + Math.min(30_000, stepMs)) : firstAt;
 		scheduleResume({ at, kind, reason: error.message, attempts, signature });
 	});
 
@@ -486,7 +496,7 @@ export default function (pi: ExtensionAPI): void {
 		if (args.trim() === "resume") {
 			const p = state.pendingResume;
 			const g = state.pendingGuard;
-			notify(ctx, (p ? `resilience: продолжение назначено на ${new Date(p.at).toTimeString().slice(0, 5)} (${p.kind}, попытка ${p.attempts}); /resilience resume cancel — отменить` : "resilience: ничего не запланировано") + (g ? `; страховка цели на ${new Date(g.at).toTimeString().slice(0, 5)} (${g.kind})` : ""));
+			notify(ctx, (p ? `resilience: продолжение назначено на ${new Date(p.at).toTimeString().slice(0, 5)} (${p.kind}, попытка ${p.attempts}); /resilience resume cancel — отменить` : "resilience: ничего не запланировано") + (g ? `; страховка цели на ${new Date(g.at).toTimeString().slice(0, 5)} (${g.kind}${g.wakes ? `, будила ${g.wakes} раз` : ""})` : "") + `; повтор без сдачи: лестница ${LADDER.map(fmtPeriod).join("/")} затем каждые ${fmtPeriod(RETRY_MS)}, лимит — каждые ${fmtPeriod(LIMIT_STEP_MS)}`);
 			return;
 		}
 		if (args.trim() === "crash-test") {
@@ -497,7 +507,7 @@ export default function (pi: ExtensionAPI): void {
 			return;
 		}
 		const records = readJson<CrashRecord[]>(crashFile(), []).reverse().slice(0, 5);
-		const lines = [`resilience: lastCrashFed=${state.lastCrashFed ?? "-"} · suppressed=${state.suppressed} · supervisor=${process.env.PI_SUPERVISED === "1" ? "on" : "off"}`];
+		const lines = [`resilience: lastCrashFed=${state.lastCrashFed ?? "-"} · suppressed=${state.suppressed} · supervisor=${process.env.PI_SUPERVISED === "1" ? "on" : "off"} · повтор без сдачи: лестница ${LADDER.map(fmtPeriod).join("/")} затем каждые ${fmtPeriod(RETRY_MS)}, лимит — каждые ${fmtPeriod(LIMIT_STEP_MS)}`];
 		if (!records.length) lines.push("crashes.json: no records");
 		for (const r of records) lines.push(`${r.timestamp} ${r.kind ?? "?"} notified=${r.notified ?? "-"} [${r.cwd ?? "?"}] ${String(r.message ?? "").slice(0, 140)}`);
 		notify(ctx, lines.join("\n"));

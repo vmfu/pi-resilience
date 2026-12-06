@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 - 2026-12-07
+
+- Periodic continuation without surrender: the attempt caps (4 for transient errors, 12 for a usage limit) are gone. After the backoff ladder (1, 3, 8, 15 minutes) the same period repeats until the connection returns (`PI_RESILIENCE_RETRY_MS`, default 15 minutes); a usage limit is retried every 20 minutes or at the reset time the provider names. The ladder and the step scale with the period, so tests run in seconds.
+- The goal guard is periodic: a goal that stays in `waiting` or `usage_limited` after an error is woken with `/goal resume` at the steady period until its state changes; a wake that works ends the guard.
+- `/resilience resume` and `/resilience` show the ladder, the steady period and the limit step.
+- `test/goal-guard.test.mjs`: no surrender over seven failed turns; three periodic wakes of a waiting goal, then silence once it moves.
 ## 0.2.0 - 2026-12-07
 
 - `reload` tool: self-service reload. The agent requests it; after the agent settles the extension sends `/resilience-reload` and pi reloads (`/resilience reload on|off` switches it). Every reload path sets the `pi.resilience.reloadPending` flag so the voice extension finishes the answer before the reload.
