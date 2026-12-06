@@ -43,5 +43,10 @@
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "1.7.0",
+		"@types/node": "26.6.2",
+		"typebox": "1.4.7"
 	}
 }

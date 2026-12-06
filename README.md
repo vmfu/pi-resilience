@@ -63,3 +63,7 @@ Environment: `PI_LAUNCHER` (default `<agent-dir>/bin/pi.cmd`, pi's managed launc
 ## License
 
 MIT
+
+## Development
+
+Type-check with the package's own config: `npm install && npx tsc -p tsconfig.json`. The devDependencies pin the exact types pi 1.7.0 ships (`typebox`, `@types/node`, `@earendil-works/pi-coding-agent`), so a language server reports no phantom module errors; bump them together with pi.
