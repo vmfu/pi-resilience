@@ -1,0 +1,4 @@
+# Sources and docs are LF everywhere: patches and extension sources must survive a Windows checkout.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
