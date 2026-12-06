@@ -519,4 +519,4 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerCommand("resilience", { description: "Resilience state and feeds. `crash-test` crashes pi on purpose in 3 s to exercise the supervisor and the crash feed", handler: report });
 }
 
-// Type-check: npm install && npx tsc -p tsconfig.json (devDependencies pin the types pi 1.7.0 ships); the extension copies fall back to ../tsconfig.json.
+// Type-check: npm install && npx tsc -p tsconfig.json (devDependencies pin the types pi 1.7.0 ships); the extension copies fall back to ../tsconfig.json; node_modules sit next to every copy.
