@@ -185,13 +185,16 @@ assert(parseCritic("all good" + NLx + "VERDICT|ok").verdict === "ok", "protocol:
 branch = [{ type: "message", message: { role: "user", content: "please continue" } }, { type: "message", message: { role: "user", content: "/goal Execute the plan F:/x/plan.md to 3/3" } }];
 const gc = goalContext(branch);
 assert(gc.planPath === "F:/x/plan.md" && gc.objective.startsWith("/goal"), "goal context: the objective and its plan from the last /goal message");
+branch = [{ type: "message", message: { role: "user", content: "Goal mode is active. Complete this goal fully:" + NLx + NLx + "<goal_objective>" + NLx + "Execute the plan F:/y/plan.md to 4/4: one task per turn." + NLx + "</goal_objective>" + NLx + "The goal_id below is only the stale-turn guard." } }, { type: "message", message: { role: "user", content: "Continue the active /goal until it is complete." } }];
+const gw = goalContext(branch);
+assert(gw.planPath === "F:/y/plan.md" && gw.objective.startsWith("Execute the plan"), "goal context: the objective inside the pi-goal wrapper, continuations skipped");
 const toolCallHandlers = handlers["tool_call"] ?? [];
 assert(toolCallHandlers.length === 1, "gate: one tool_call handler registered");
 const gateCtx = { sessionManager: { getBranch: () => branch }, cwd: "F:/Projects/test", ui: { notify() {} } };
 const blocked = await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx);
 assert(blocked && blocked.block && /critic/.test(blocked.reason), `gate wiring: goal_complete blocked (${blocked ? blocked.reason.slice(0, 70) : "not blocked"})`);
 assert((await toolCallHandlers[0]({ toolName: "read", input: {} }, gateCtx)) === undefined, "gate wiring: other tools are not touched");
-writeFileSync(join(testAgentDir, "critic-verdict.json"), JSON.stringify({ stamp: criticStamp(gc.objective, null, null), verdict: "ok", findings: [], runs: 1, ts: new Date().toISOString() }));
+writeFileSync(join(testAgentDir, "critic-verdict.json"), JSON.stringify({ stamp: criticStamp(goalContext(branch).objective, null, null), verdict: "ok", findings: [], runs: 1, ts: new Date().toISOString() }));
 assert((await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx)) === undefined, "gate wiring: a fresh ok lets goal_complete through");
 branch = [...branch, { type: "message", message: { role: "user", content: "/goal a different objective" } }];
 assert((await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx))?.block === true, "gate wiring: a changed objective makes the verdict stale");

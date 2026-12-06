@@ -192,9 +192,12 @@ export function goalContext(entries: ReadonlyArray<Record<string, unknown>>): { 
 		if (!message || message.role !== "user") continue;
 		const content = message.content;
 		const text = typeof content === "string" ? content : Array.isArray(content) ? content.map((b) => (b && typeof b === "object" && (b as { text?: unknown }).text ? String((b as { text?: string }).text) : "")).join(" ") : "";
-		if (!text.trim().startsWith("/goal")) continue;
-		const plan = /([A-Za-z]:[\\/][^\s`"']+?[.]md)/.exec(text);
-		return { objective: text.trim(), planPath: plan ? plan[1] : null };
+		// pi-goal unfolds /goal into a prompt whose objective sits inside <goal_objective>…</goal_objective>; a typed /goal line is honoured too
+		const wrapped = /<goal_objective>([\s\S]*?)<\/goal_objective>/.exec(text);
+		const objective = wrapped ? wrapped[1].trim() : text.trim().startsWith("/goal") ? text.trim() : null;
+		if (!objective) continue;
+		const plan = /([A-Za-z]:[\\/][^\s`"\x27]+?[.]md)/.exec(objective);
+		return { objective, planPath: plan ? plan[1] : null };
 	}
 	return { objective: "", planPath: null };
 }
