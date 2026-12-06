@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.3 - 2026-12-07
+
+- The critic: one bounded review before a goal closes. `goal_complete` is blocked (through the `tool_call` event) until the `critic` tool has recorded `ok` for the current plan state — the stamp is the objective, the plan text and the repository head, so any change makes a verdict stale. The `critic` tool delegates to the `critic` subagent (glm-5.3-flash, at most 20 tool calls, three short commands) with the plan, the objective, the recent commits and the agent's report; the answer is `FINDING|kind|what|fix` lines and `VERDICT|ok|not_ok`. A repeated finding makes the gate ask for `goal_wait` instead of another fix. Switch: `/resilience critic on|off`.
+- `agents/critic.md`: the reviewer agent (read, grep, ls, bash; acceptance read-only).
+- `test/goal-guard.test.mjs`: the gate without, with a stale, with a not_ok and with a fresh ok verdict; the switch; the answer protocol; the goal context; the wired `tool_call` handler.
 ## 0.2.2 - 2026-12-07
 
 - Queued command: `<agent-dir>/queued-command.txt` is sent as the user's message after the agent settles — once; the file is removed after a successful send, so the agent can start a `/goal` for itself or the operator can leave a command.

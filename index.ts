@@ -11,7 +11,11 @@
  *          the rest is delivered at the end of the current turn.
  */
 import { appendFileSync, existsSync, readFileSync, statSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { createHash, randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -54,6 +58,8 @@ interface State {
 	pendingGuard?: Guard | null;
 	/** Self-service reload (the `reload` tool); undefined means enabled. */
 	reloadEnabled?: boolean;
+	/** The critic gate on `goal_complete`; undefined means enabled. */
+	criticEnabled?: boolean;
 }
 
 interface LoadIssues {
@@ -144,6 +150,7 @@ export function decideResume(goal: { status: string } | null): "yield" | "own" {
 	return goal && goal.status !== "complete" ? "yield" : "own";
 }
 /** How long past the earliest sensible resume time resilience waits before it wakes a goal that pi-goal did not resume; overridable for tests. */
+const NL = String.fromCharCode(10);
 const GUARD_MARGIN_MS = Number(process.env.PI_RESILIENCE_GUARD_MARGIN_MS) || 30 * 60_000;
 /** The steady retry period once the backoff ladder is over: retries never stop, the connection may come back at any time; overridable for tests. */
 export const RETRY_MS = Number(process.env.PI_RESILIENCE_RETRY_MS) || 15 * 60_000;
@@ -152,6 +159,157 @@ export const LADDER: number[] = [1 / 15, 3 / 15, 8 / 15, 1].map((k) => Math.max(
 /** A usage limit is retried at this step (20 minutes by default) or at the reset time the provider names. */
 export const LIMIT_STEP_MS = Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(RETRY_MS * 4 / 3));
 const fmtPeriod = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} мин` : ms < 1000 ? `${ms} мс` : `${Math.round(ms / 1000)} с`);
+// ---- Critic: one bounded review before a goal closes ---------------------------------------------------------------------------
+export interface CriticFinding {
+	kind: string;
+	text: string;
+}
+export interface CriticVerdict {
+	stamp: string;
+	verdict: "ok" | "not_ok";
+	findings: CriticFinding[];
+	/** How many critic runs produced the same finding kinds for this stamp: the second one is a question for the operator. */
+	runs: number;
+	ts: string;
+}
+const verdictFile = (): string => join(agentDir(), "critic-verdict.json");
+const readVerdict = (): CriticVerdict | null => {
+	try {
+		const v = JSON.parse(readFileSync(verdictFile(), "utf-8")) as CriticVerdict;
+		return v && typeof v.stamp === "string" && (v.verdict === "ok" || v.verdict === "not_ok") ? v : null;
+	} catch {
+		return null;
+	}
+};
+const writeVerdict = (v: CriticVerdict | null): void => {
+	if (v) writeFileSync(verdictFile(), JSON.stringify(v, null, 1), "utf-8");
+	else if (existsSync(verdictFile())) rmSync(verdictFile(), { force: true });
+};
+/** The goal of this session: the objective text and the plan it names, from the last `/goal` message on the branch. */
+export function goalContext(entries: ReadonlyArray<Record<string, unknown>>): { objective: string; planPath: string | null } {
+	for (const entry of [...entries].reverse()) {
+		const message = (entry as { message?: { role?: string; content?: unknown } }).message;
+		if (!message || message.role !== "user") continue;
+		const content = message.content;
+		const text = typeof content === "string" ? content : Array.isArray(content) ? content.map((b) => (b && typeof b === "object" && (b as { text?: unknown }).text ? String((b as { text?: string }).text) : "")).join(" ") : "";
+		if (!text.trim().startsWith("/goal")) continue;
+		const plan = /([A-Za-z]:[\\/][^\s`"']+?[.]md)/.exec(text);
+		return { objective: text.trim(), planPath: plan ? plan[1] : null };
+	}
+	return { objective: "", planPath: null };
+}
+/** What the critic approved: the objective, the plan text and the head of the plan's repository. Any change makes the verdict stale. */
+export function criticStamp(objective: string, planText: string | null, head: string | null): string {
+	return createHash("sha256").update(objective).update("\0").update(planText ?? "").update("\0").update(head ?? "").digest("hex").slice(0, 16);
+}
+export function criticGate(verdict: CriticVerdict | null, stamp: string, enabled: boolean): { block: boolean; reason: string } {
+	if (!enabled) return { block: false, reason: "" };
+	if (verdict && verdict.stamp === stamp && verdict.verdict === "ok") return { block: false, reason: "" };
+	const state = !verdict ? "no critic verdict yet" : verdict.stamp !== stamp ? "the critic verdict is stale: the plan or the repository changed since it" : `the critic said not_ok (${verdict.findings.map((f) => f.kind).join(", ") || "no kinds"})`;
+	const again = verdict && verdict.stamp === stamp && verdict.verdict === "not_ok" && verdict.runs >= 2;
+	return {
+		block: true,
+		reason: `resilience: goal_complete is blocked — ${state}. Call the \`critic\` tool (a bounded review of the plan and its evidence table), fix what it finds and call it once more${again ? ". The same finding repeated: stop fixing and call goal_wait with the question and the finding for the operator" : ""}.`,
+	};
+}
+type DelegationEvents = { REQUEST: string; RESPONSE: string; UPDATE: string };
+let delegationEvents: DelegationEvents | null | undefined;
+async function loadDelegationEvents(): Promise<DelegationEvents> {
+	if (delegationEvents) return delegationEvents;
+	const name = "pi-subagents/delegation";
+	const pick = (mod: Record<string, string>) => ({ REQUEST: mod.SUBAGENT_DELEGATION_REQUEST_EVENT, RESPONSE: mod.SUBAGENT_DELEGATION_RESPONSE_EVENT, UPDATE: mod.SUBAGENT_DELEGATION_UPDATE_EVENT });
+	try {
+		// pi-subagents lives in the agent dir's npm root: resolve it from there, fall back to a plain import
+		const req = createRequire(join(agentDir(), "npm", "node_modules", "_resilience.cjs"));
+		const mod = (await import(pathToFileURL(req.resolve(name)).href)) as Record<string, string>;
+		delegationEvents = pick(mod);
+	} catch {
+		const mod = (await import(name)) as Record<string, string>;
+		delegationEvents = pick(mod);
+	}
+	return delegationEvents;
+}
+const CRITIC_AGENT = "critic";
+export function parseCritic(text: string): { verdict: "ok" | "not_ok"; findings: CriticFinding[] } {
+	const findings: CriticFinding[] = [];
+	let verdict: "ok" | "not_ok" = "not_ok";
+	for (const line of text.split(NL)) {
+		const f = /^FINDING[|]([^|]+)[|](.+)$/.exec(line.trim());
+		if (f) findings.push({ kind: f[1].trim(), text: f[2].trim() });
+		if (/^VERDICT[|]ok\b/.test(line.trim())) verdict = "ok";
+	}
+	return { verdict: findings.length && verdict === "ok" ? "not_ok" : verdict, findings };
+}
+function runGit(cwd: string, args: string[]): string | null {
+	try {
+		return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
+	} catch {
+		return null;
+	}
+}
+const currentStamp = (ctx: ExtensionContext): { stamp: string; objective: string; planPath: string | null; planText: string | null; repo: string } => {
+	const { objective, planPath } = goalContext(ctx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>);
+	const planText = planPath && existsSync(planPath) ? readFileSync(planPath, "utf-8") : null;
+	const repo = planPath ? runGit(dirname(planPath), ["rev-parse", "--show-toplevel"]) ?? dirname(planPath) : ctx.cwd;
+	return { stamp: criticStamp(objective, planText, runGit(repo, ["rev-parse", "HEAD"])), objective, planPath, planText, repo };
+};
+async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string, onStatus: (text: string | undefined) => void): Promise<{ text: string; verdict: CriticVerdict | null }> {
+	const events = await loadDelegationEvents();
+	const cur = currentStamp(ctx);
+	if (!cur.objective) return { text: "critic: no active /goal on this branch — nothing to review (pass the plan path in a goal, or review by hand)", verdict: null };
+	const log = runGit(cur.repo, ["log", "--oneline", "-n", "60"]) ?? "(git log unavailable)";
+	const task = [
+		`Plan: ${cur.planPath ?? "(no plan file: the objective itself is the definition of done)"}`,
+		`Objective: ${cur.objective}`,
+		`Repository: ${cur.repo}`,
+		"Recent commits:" + NL + log,
+		report ? `The agent's final report:` + NL + report : "",
+		"Review the plan and its requirement-to-evidence table against the real state, under your tool budget, and answer with the protocol.",
+	].filter(Boolean).join(NL + NL);
+	const requestId = randomUUID();
+	const request = {
+		requestId,
+		ownerRunId: `critic-${requestId.slice(0, 8)}`,
+		nodeId: "critic",
+		agent: CRITIC_AGENT,
+		task: task,
+		context: "fresh",
+		cwd: cur.repo,
+		result: { kind: "text" },
+		timeoutMs: 15 * 60 * 1000,
+		thinking: "medium",
+	};
+	const started = Date.now();
+	return new Promise((resolve) => {
+		const stopUpdate = pi.events.on(events.UPDATE, (payload: unknown) => {
+			const update = payload as { requestId?: string; currentTool?: string; usage?: { turns?: number } };
+			if (update.requestId !== requestId) return;
+			onStatus(`critic: ${update.currentTool ?? "thinking"} · turn ${update.usage?.turns ?? "?"} · ${Math.round((Date.now() - started) / 1000)} s`);
+		});
+		const stopResponse = pi.events.on(events.RESPONSE, (payload: unknown) => {
+			const response = payload as { requestId?: string; status: string; error?: string; usage?: { turns?: number; toolCalls?: number; input?: number; output?: number }; result?: { kind?: string; text?: string } };
+			if (response.requestId !== requestId) return;
+			stopUpdate();
+			stopResponse();
+			onStatus(undefined);
+			const text = response.result?.kind === "text" ? (response.result.text ?? "") : "";
+			if (!text) {
+				resolve({ text: `critic: no answer (${response.status}${response.error ? `: ${response.error}` : ""})`, verdict: null });
+				return;
+			}
+			const parsed = parseCritic(text);
+			const previous = readVerdict();
+			const sameKinds = previous && previous.stamp === cur.stamp && previous.verdict === "not_ok" && previous.findings.map((f) => f.kind).join(",") === parsed.findings.map((f) => f.kind).join(",");
+			const verdict: CriticVerdict = { stamp: cur.stamp, verdict: parsed.verdict, findings: parsed.findings, runs: parsed.verdict === "not_ok" && sameKinds ? previous.runs + 1 : 1, ts: new Date().toISOString() };
+			writeVerdict(verdict);
+			const usage = response.usage;
+			const meta = `${response.status} · ${usage?.turns ?? "?"} turns · ${usage?.toolCalls ?? "?"} tool calls · ${((usage?.input ?? 0) + (usage?.output ?? 0)).toLocaleString("en-US")} tokens · ${Math.round((Date.now() - started) / 1000)} s`;
+			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: every row of the evidence table held"] : []), "", meta].join(NL), verdict });
+		});
+		pi.events.emit(events.REQUEST, request);
+	});
+}
+
 /** A command queued for the moment the agent settles: the file is sent as the user's message once and removed. */
 const queuedCommandFile = (): string => join(agentDir(), "queued-command.txt");
 const logLine = (text: string): void => {
@@ -407,6 +565,30 @@ export default function (pi: ExtensionAPI): void {
 		scheduleResume({ at, kind, reason: error.message, attempts, signature });
 	});
 
+	// ---- Critic: the tool, the switch and the gate on goal_complete ----------------------------------------------------------------
+	pi.registerTool({
+		name: "critic",
+		label: "Critic",
+		description: "One bounded review of the plan and its evidence table by the `critic` subagent (glm-5.3-flash, at most 20 tool calls): every row against the real state, findings as `kind: text`, then VERDICT ok or not_ok. goal_complete stays blocked until this tool records ok for the current plan state; call it once more after fixing. Switch: /resilience critic on|off.",
+		promptSnippet: "Bounded plan review before goal_complete",
+		promptGuidelines: ["Call critic before goal_complete: the gate stays shut without a fresh ok verdict; fix what it finds, call it once more, and if the same finding repeats call goal_wait with the question for the operator."],
+		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })) }),
+		async execute(_id, raw, signal, _onUpdate, ctx) {
+			if (state.criticEnabled === false) return { content: [{ type: "text", text: "critic is switched off; /resilience critic on enables it" }], details: {}, terminate: false };
+			const p = (raw ?? {}) as { report?: string };
+			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined));
+			logLine(`critic: ${r.verdict ? `${r.verdict.verdict} run ${r.verdict.runs}` : "no verdict"}`);
+			return { content: [{ type: "text", text: r.text }], details: r.verdict ?? {}, isError: !r.verdict || r.verdict.verdict !== "ok" };
+		},
+	});
+	pi.on("tool_call", (event: { toolName: string; input?: Record<string, unknown> }, ctx: ExtensionContext) => {
+		if (event.toolName !== "goal_complete") return undefined;
+		const cur = currentStamp(ctx);
+		const gate = criticGate(readVerdict(), cur.stamp, state.criticEnabled !== false);
+		if (gate.block) logLine("critic gate: goal_complete blocked");
+		return gate.block ? { block: true, reason: gate.reason } : undefined;
+	});
+
 	// ---- Self-service reload: the agent presses the button itself --------------------------------------------
 	// pi cannot reload while the agent runs, and tools do not get a command ctx: the tool records the request and ends
 	// the run; after the agent settles the command below runs ctx.reload() (the /reload flow). Switchable.
@@ -458,6 +640,13 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	const report = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+		if (args.trim() === "critic off" || args.trim() === "critic on") {
+			state = { ...state, criticEnabled: args.trim() === "critic on" };
+			writeState(state);
+			const v = readVerdict();
+			notify(ctx, `resilience: критик (запор goal_complete) ${state.criticEnabled ? "ВКЛ" : "ВЫКЛ"}; вердикт: ${v ? `${v.verdict} от ${v.ts.slice(11, 19)}, прогон ${v.runs}` : "нет"}`);
+		return;
+		}
 		if (args.trim() === "reload off") {
 			state = { ...state, reloadEnabled: false };
 			writeState(state);

@@ -10,6 +10,7 @@ Crash recovery and error feedback for [pi](https://pi.dev) coding-agent sessions
 - **Resume.** A turn killed by a provider error is resumed automatically: a 429 usage limit at the reset time it names, transient errors and DNS outages with backoff. While a goal owns the loop resilience yields to pi-goal and stands guard, waking a goal that has not moved with `/goal resume`.
 - **Reload.** The `reload` tool lets the agent request a reload of extensions; it happens after the agent settles, and the voice extension finishes the answer first.
 - **Remind.** Dated reminders (`reminders.json`, `/resilience remind <date> <text>`) are shown once at session start when due.
+- **Review once.** Before a goal closes, the `critic` subagent reviews the plan and its evidence table under a hard tool budget; `goal_complete` stays blocked until it records `ok` for the current plan state, and a repeated finding asks the operator through `goal_wait`.
 
 ## Install
 
