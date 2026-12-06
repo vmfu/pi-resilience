@@ -1,0 +1,120 @@
+// Unit test of the quota untangling (resilience and pi-goal): with a goal that owns the loop resilience yields and
+// stands guard, waking the goal with /goal resume only when it has not moved past the deadline; without a goal
+// resilience resumes the turn itself, as before. Runs against the TypeScript source compiled on the fly.
+//
+// Needs pi's agent dir (PI_CODING_AGENT_DIR, default F:/PI) with the LSP fork's node_modules for the `typebox` types,
+// and a global TypeScript (`npm root -g`); override the compiler with PI_TSC. Duration: about two minutes (the guard
+// waits past the one-minute earliest resume time twice).
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const packageDir = resolve(join(dirname(fileURLToPath(import.meta.url)), ".."));
+const agentDirEnv = process.env.PI_CODING_AGENT_DIR || "F:/PI";
+const extensionsDir = join(agentDirEnv, "extensions");
+// TypeScript: PI_TSC, else the standard global npm location (Windows %APPDATA%\npm\node_modules), else `npm root -g` through a shell.
+const globalTsc = process.env.APPDATA ? join(process.env.APPDATA, "npm", "node_modules", "typescript", "bin", "tsc") : undefined;
+const TSC = process.env.PI_TSC || (globalTsc && existsSync(globalTsc) ? globalTsc : join(execFileSync("npm", ["root", "-g"], { encoding: "utf-8", shell: true }).trim(), "typescript", "bin", "tsc"));
+const testAgentDir = mkdtempSync(join(tmpdir(), "resilience-test-"));
+process.env.PI_CODING_AGENT_DIR = testAgentDir;
+process.env.PI_RESILIENCE_GUARD_MARGIN_MS = "300";
+// The compiled module imports `typebox` at runtime: compile next to a node_modules that has it.
+const outDir = join(extensionsDir, "pi-lsp-client", ".resilience-test-out");
+rmSync(outDir, { recursive: true, force: true });
+mkdirSync(outDir, { recursive: true });
+// Compile with the extensions tsconfig (its type roots and path mappings) into a directory that can resolve `typebox` at runtime.
+const source = join(packageDir, "index.ts");
+const driveRoot = resolve(source, "/");
+const built = dirname(join(outDir, relative(driveRoot, source)));
+const tsconfig = join(outDir, "tsconfig.test.json");
+writeFileSync(join(outDir, "package.json"), JSON.stringify({ type: "module" }));
+writeFileSync(tsconfig, JSON.stringify({ extends: join(extensionsDir, "tsconfig.json"), compilerOptions: { noEmit: false, outDir, rootDir: driveRoot }, include: [source] }));
+try {
+	execFileSync(process.execPath, [TSC, "-p", tsconfig], { stdio: ["ignore", "pipe", "pipe"] });
+} catch (error) {
+	console.error("tsc failed:", String(error.stdout || ""), String(error.stderr || ""));
+	process.exit(1);
+}
+// Node16 emit follows the package type: load ESM directly, CommonJS through createRequire.
+const compiledPath = join(built, "index.js");
+const compiled = readFileSync(compiledPath, "utf-8");
+const isEsm = /^import |^export /m.test(compiled);
+
+const mod = isEsm ? await import(pathToFileURL(compiledPath).href) : createRequire(import.meta.url)(compiledPath).default ?? createRequire(import.meta.url)(compiledPath);
+const { lastGoalState, decideResume } = mod;
+const assert = (cond, message) => {
+	if (!cond) {
+		console.error("FAIL:", message);
+		process.exit(1);
+	}
+	console.log("ok:", message);
+};
+
+assert(decideResume(null) === "own", "no goal: resilience resumes itself");
+assert(decideResume({ status: "active" }) === "yield", "active goal: yield to pi-goal");
+assert(decideResume({ status: "usage_limited" }) === "yield", "usage-limited goal: yield to pi-goal");
+assert(decideResume({ status: "waiting" }) === "yield", "waiting goal: yield to pi-goal");
+assert(decideResume({ status: "complete" }) === "own", "completed goal: resilience resumes itself");
+assert(lastGoalState([{ type: "custom", customType: "goal-state", data: { goal: { status: "active", updatedAt: 7 } } }])?.updatedAt === 7, "lastGoalState reads the goal entry");
+assert(lastGoalState([{ type: "custom", customType: "goal-state", data: { goal: null } }]) === null, "cleared goal reads as none");
+assert(lastGoalState([]) === null, "empty branch reads as none");
+
+const handlers = {};
+const calls = [];
+const pi = new Proxy({}, {
+	get: (_target, key) => (...args) => {
+		if (key === "on") (handlers[args[0]] ??= []).push(args[1]);
+		if (key === "sendUserMessage" || key === "sendMessage") calls.push([key, args[0]]);
+		return undefined;
+	},
+});
+mod.default(pi);
+let branch = [];
+const ctx = { sessionManager: { getBranch: () => branch }, ui: { notify() {} } };
+writeFileSync(join(testAgentDir, "load-issues.json"), JSON.stringify({ ts: new Date().toISOString(), errors: [], warnings: [] }));
+// Several handlers may listen to one event (resurrection and self-service reload both sit on agent_settled): fire them all.
+const fire = async (name, ...args) => {
+	for (const handler of handlers[name] ?? []) await handler(...args);
+};
+await fire("session_start", {}, ctx);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const started = Date.now();
+const stateNow = () => JSON.parse(readFileSync(join(testAgentDir, "resilience.json"), "utf-8"));
+
+// The provider prints the reset time in its own zone (UTC+8); a reset one second from now makes the earliest resume time a minute away.
+const pad = (n) => String(n).padStart(2, "0");
+const utc8 = new Date(Date.now() + 1000 + 8 * 3600 * 1000);
+const resetAt = `${utc8.getUTCFullYear()}-${pad(utc8.getUTCMonth() + 1)}-${pad(utc8.getUTCDate())} ${pad(utc8.getUTCHours())}:${pad(utc8.getUTCMinutes())}:${pad(utc8.getUTCSeconds())}`;
+// Case 1: a usage-limited goal owns the loop: no own resume, a guard is set, and it wakes the stuck goal.
+await fire("agent_end", { messages: [{ role: "assistant", stopReason: "error", errorMessage: `429: Usage limit reached for 5 hour. Your limit will reset at ${resetAt}` }] }, ctx);
+branch = [{ type: "custom", customType: "goal-state", data: { goal: { status: "usage_limited", updatedAt: 42 } } }];
+await fire("agent_settled", { aborted: false }, ctx);
+let st = stateNow();
+assert(!st.pendingResume, "yield: resilience schedules no resume of its own");
+assert(st.pendingGuard && st.pendingGuard.updatedAt === 42 && st.pendingGuard.kind === "limit", "yield: a guard is set for the stuck goal");
+// The earliest sensible resume time is a minute after the error: the guard waits past it, so must the test.
+await sleep(62_000);
+assert(calls.some((c) => c[0] === "sendUserMessage" && c[1] === "/goal resume"), "guard: the goal that did not move is woken with /goal resume");
+
+// Case 2: the goal moved on (pi-goal resumed it): the guard stays silent.
+calls.length = 0;
+await fire("agent_end", { messages: [{ role: "assistant", stopReason: "error", errorMessage: "Connection error.: read ECONNRESET" }] }, ctx);
+branch = [{ type: "custom", customType: "goal-state", data: { goal: { status: "active", updatedAt: 100 } } }];
+await fire("agent_settled", { aborted: false }, ctx);
+branch = [{ type: "custom", customType: "goal-state", data: { goal: { status: "active", updatedAt: 101 } } }];
+await sleep(62_000);
+assert(!calls.some((c) => c[0] === "sendUserMessage"), "guard: silent when the goal moved on");
+
+// Case 3: no goal: the existing behaviour, resilience schedules its own resume.
+await fire("agent_end", { messages: [{ role: "assistant", stopReason: "error", errorMessage: "Connection error.: getaddrinfo ENOTFOUND api.z.ai" }] }, ctx);
+branch = [{ type: "custom", customType: "goal-state", data: { goal: null } }];
+await fire("agent_settled", { aborted: false }, ctx);
+st = stateNow();
+assert(st.pendingResume && st.pendingResume.kind === "transient", "no goal: resilience schedules its own resume");
+console.log(`elapsed ${Math.round((Date.now() - started) / 1000)} s`);
+console.log("resilience.log:", readFileSync(join(testAgentDir, "resilience.log"), "utf-8").trim().split("\n").map((l) => l.slice(24)).join(" | "));
+rmSync(outDir, { recursive: true, force: true });
+process.exit(0);

@@ -7,6 +7,9 @@ Crash recovery and error feedback for [pi](https://pi.dev) coding-agent sessions
 - **Prevent.** An unhandled rejection that originates in a local extension never takes pi down: it is logged to `extension-errors.log` and fed to the agent. Anything else keeps pi's own handling.
 - **Recover.** `bin/pi-supervised.mjs` runs pi through your launcher and, after a crash (exit code 1 plus a fresh record in `crashes.json`), reopens the crashed session with `pi --session <file>` (fallback `pi --continue`) in the same terminal — at most 3 restarts per 10 minutes, never on a clean exit or a config error. `bin/pi-loadcheck.mjs` captures the startup "Extension issues" in a separate process, so nothing is loaded twice.
 - **Learn.** At session start the crash record, suppressed errors and load issues are sent to the agent as a message that starts a turn: *find the root cause, fix it, report*. A turn that dies from a provider error is resumed in time: a 429 usage limit at the reset time it names (printed in UTC+8 by Z.ai), transient errors with backoff (1, 3, 8, 15 min); never auth or bad-request errors. Feeds are deduplicated (10 min) and rate limited (one triggered turn per 2 min); the rest is delivered into the context at the end of the current turn.
+- **Resume.** A turn killed by a provider error is resumed automatically: a 429 usage limit at the reset time it names, transient errors and DNS outages with backoff. While a goal owns the loop resilience yields to pi-goal and stands guard, waking a goal that has not moved with `/goal resume`.
+- **Reload.** The `reload` tool lets the agent request a reload of extensions; it happens after the agent settles, and the voice extension finishes the answer first.
+- **Remind.** Dated reminders (`reminders.json`, `/resilience remind <date> <text>`) are shown once at session start when due.
 
 ## Install
 

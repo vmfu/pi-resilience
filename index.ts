@@ -1,19 +1,18 @@
 /**
- * pi-resilience — crash recovery and error feedback for pi coding-agent sessions.
+ * resilience — prevent, recover, learn.
  *
  * prevent: an unhandled rejection that originates in a local extension (<agent-dir>/extensions/…) never takes pi
  *          down. Anything else keeps Node's default behaviour, which is pi's own crash handling.
- * recover: bin/pi-supervised.mjs reopens the crashed session with `pi --session <file>` after a crash; this
- *          extension only recognises that.
- * learn:   everything that goes wrong is fed to the agent as a message that starts a turn with the instruction to
- *          fix it: crash records (crashes.json), suppressed rejections, the error log since the last feed, the
- *          startup "Extension issues" written by bin/pi-loadcheck.mjs, and a turn that died from a provider error,
- *          which is resumed in time (429 usage limit at the named reset time, transient errors with backoff).
- *          Feeds are deduplicated and rate limited: at most one triggered turn per FLOOD_MS, the rest is delivered
- *          at the end of the current turn.
+ * recover: pi-supervised.mjs behind the `pi` wrapper resumes the session with `pi -r` after a crash.
+ * learn:   everything that goes wrong without a crash is fed to the agent as a message, so a turn starts with the
+ *          error and the instruction to fix it: crash records (crashes.json), suppressed rejections, the error log
+ *          since the last feed, and the startup "Extension issues" that pi-loadcheck.mjs wrote to load-issues.json
+ *          before pi started. Feeding is deduplicated and rate limited: at most one triggered turn per FLOOD_MS,
+ *          the rest is delivered at the end of the current turn.
  */
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 interface CrashRecord {
@@ -35,11 +34,24 @@ interface PendingResume {
 	signature: string;
 }
 
+interface Guard {
+	at: number;
+	kind: "limit" | "transient";
+	reason: string;
+	/** The goal-state the guard was set for: it only wakes a goal that has not moved since. */
+updatedAt: number;
+	status: string;
+}
+
 interface State {
 	lastCrashFed: string | null;
 	suppressed: number;
 	errorLogLinesFed: number;
 	pendingResume?: PendingResume | null;
+	/** Guard over a goal that pi-goal did not resume in time (quota untangling). */
+	pendingGuard?: Guard | null;
+	/** Self-service reload (the `reload` tool); undefined means enabled. */
+	reloadEnabled?: boolean;
 }
 
 interface LoadIssues {
@@ -67,6 +79,14 @@ const crashFile = () => join(agentDir(), "crashes.json");
 const stateFile = () => join(agentDir(), "resilience.json");
 const errorLog = () => join(agentDir(), "extension-errors.log");
 const loadIssuesFile = () => join(agentDir(), "load-issues.json");
+const remindersFile = () => join(agentDir(), "reminders.json");
+
+interface Reminder {
+	/** ISO date, YYYY-MM-DD; shown once at the first session start on or after it. */
+	at: string;
+	text: string;
+	delivered?: string;
+}
 const extensionsRoot = () => norm(join(agentDir(), "extensions")) + "/";
 
 function readJson<T>(file: string, fallback: T): T {
@@ -104,12 +124,38 @@ function notify(ctx: ExtensionContext | null | undefined, text: string, level: L
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-const clock = (at: number) => new Date(at).toTimeString().slice(0, 5);
+
+/** pi-goal persists its goal as `goal-state` custom entries; the last one on the branch is the current state. */
+export function lastGoalState(entries: ReadonlyArray<Record<string, unknown>>): { status: string; updatedAt: number } | null {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry && entry.type === "custom" && entry.customType === "goal-state") {
+			const goal = (entry.data as { goal?: { status?: string; updatedAt?: number } } | undefined)?.goal;
+			return goal && typeof goal.status === "string" ? { status: goal.status, updatedAt: goal.updatedAt ?? 0 } : null;
+		}
+	}
+	return null;
+}
+
+/** While a goal owns the loop (any state but complete), pi-goal resumes its own work and keeps its accounting; resilience only stands guard past a deadline. */
+export function decideResume(goal: { status: string } | null): "yield" | "own" {
+	return goal && goal.status !== "complete" ? "yield" : "own";
+}
+/** How long past the earliest sensible resume time resilience waits before it wakes a goal that pi-goal did not resume; overridable for tests. */
+const GUARD_MARGIN_MS = Number(process.env.PI_RESILIENCE_GUARD_MARGIN_MS) || 30 * 60_000;
+const logLine = (text: string): void => {
+	try {
+		appendFileSync(join(agentDir(), "resilience.log"), `${new Date().toISOString()} ${text}\n`, "utf-8");
+	} catch {
+		/* best effort */
+	}
+};
 
 export default function (pi: ExtensionAPI): void {
 	let currentCtx: ExtensionContext | null = null;
 	let state = readState();
 	let lastTriggerAt = 0;
+	let reloadRequested = false;
 	const recent = new Map<string, number>();
 
 	/** One door for everything that goes wrong: deduplicated, rate limited, always ends in the agent's context. */
@@ -120,42 +166,65 @@ export default function (pi: ExtensionAPI): void {
 		if (seen !== undefined && now - seen < DEDUPE_MS) return;
 		const trigger = item.errors && now - lastTriggerAt > FLOOD_MS;
 		if (trigger) lastTriggerAt = now;
-		const task = `Task: find the root cause. If the source is an extension under ${extensionsRoot()}, fix it (edit, type-check, commit) and report briefly. If it is pi core or something external, explain and propose a workaround. Never just acknowledge.`;
+		const task = `Задача: найди первопричину. Если источник — расширение в ${extensionsRoot()}, почини его (правка, проверка типов, коммит) и доложи коротко. Если это ядро pi или внешнее — объясни и предложи обход. Не отделывайся подтверждением.`;
 		try {
 			pi.sendMessage({ customType: "extension-error", content: `**${item.title}**\n\n${item.body}\n\n${task}`, display: true, details: { source: item.source, errors: item.errors } }, { deliverAs: "followUp", triggerTurn: trigger });
 		} catch {
 			/* stale pi object after reload */
 			return;
 		}
-		notify(currentCtx, `${item.title}${trigger ? "" : " — delivered into the context without starting a turn"}`, item.errors ? "warning" : "info");
+		notify(currentCtx, `${item.title}${trigger ? "" : " — доложу в контекст без запуска хода"}`, item.errors ? "warning" : "info");
 	};
 
 	pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
 		currentCtx = ctx;
-		// 1. The previous run crashed and the supervisor (or the user) reopened the session.
+		// Reminders (`/resilience remind <YYYY-MM-DD> <text>`): due ones are shown once, without starting a turn.
+		try {
+			const reminders = readJson<Reminder[]>(remindersFile(), []);
+			const today = new Date().toISOString().slice(0, 10);
+			let changed = false;
+			for (const reminder of reminders) {
+				if (typeof reminder.at !== "string" || reminder.at > today || reminder.delivered) continue;
+				reminder.delivered = new Date().toISOString();
+				changed = true;
+				try {
+					pi.sendMessage({ customType: "reminder", content: `**Напоминание (${reminder.at})**: ${reminder.text}`, display: true, details: { at: reminder.at } }, { triggerTurn: false, deliverAs: "nextTurn" });
+				} catch {
+					/* stale pi object */
+				}
+				notify(ctx, `Напоминание (${reminder.at}): ${reminder.text.slice(0, 160)}`, "warning");
+			}
+			if (changed) writeFileSync(remindersFile(), JSON.stringify(reminders, null, 1), "utf-8");
+		} catch {
+			/* best effort */
+		}
+		// 1. The previous run crashed and the supervisor (or the user) resumed the session.
 		const records = readJson<CrashRecord[]>(crashFile(), []).filter((r) => typeof r.timestamp === "string" && typeof r.message === "string");
 		const fresh = records.filter((r) => (!state.lastCrashFed || (r.timestamp ?? "") > state.lastCrashFed) && (!r.cwd || norm(r.cwd) === norm(ctx.cwd)));
 		if (fresh.length) {
 			const latest = fresh[fresh.length - 1];
 			state = { ...state, lastCrashFed: latest.timestamp ?? null };
 			writeState(state);
-			const supervised = process.env.PI_SUPERVISED === "1" ? "pi was restarted by the supervisor (pi --session with the crashed session file)" : "pi was started by hand";
-			feed({ source: "crash", title: `Previous run crashed — ${latest.kind ?? "unknown"} · ${latest.timestamp}`, errors: true, body: `${supervised}.\nSession: ${latest.sessionFile ?? "?"}\nMessage: ${latest.message}\nStack (first 1500 chars):\n${(latest.stack ?? "").slice(0, 1500)}` });
+			const supervised = process.env.PI_SUPERVISED === "1" ? "pi перезапущен надзирателем: pi --session с файлом крашнувшейся сессии" : "pi запущен вручную";
+			feed({ source: "crash", title: `Сбой предыдущего запуска — ${latest.kind ?? "unknown"} · ${latest.timestamp}`, errors: true, body: `${supervised}.\nСессия: ${latest.sessionFile ?? "?"}\nСообщение: ${latest.message}\nСтек (первые 1500 знаков):\n${(latest.stack ?? "").slice(0, 1500)}` });
 		}
-		// 2. A resume scheduled before a restart is still due: carry it over (or drop it when it is long past).
-		if (state.pendingResume && state.pendingResume.at > Date.now() - 12 * 60 * 60 * 1000) scheduleResume({ ...state.pendingResume, at: Math.max(state.pendingResume.at, Date.now() + 30_000) });
-		else if (state.pendingResume) persistResume(null);
-		// 3. Suppressed errors that were never fed (another cwd, or a feed that could not be delivered).
+		// 2. Suppressed errors that were never fed (another cwd, or a feed that could not be delivered).
 		if (existsSync(errorLog())) {
-			const lines = readFileSync(errorLog(), "utf-8").split("\n");
+			const text = readFileSync(errorLog(), "utf-8");
+			const lines = text.split("\n");
 			if (lines.length > state.errorLogLinesFed) {
 				const unfed = lines.slice(Math.max(0, state.errorLogLinesFed - 1)).join("\n");
 				state = { ...state, errorLogLinesFed: lines.length };
 				writeState(state);
-				if (unfed.trim()) feed({ source: "error-log", title: `Suppressed extension errors since last time — ${unfed.split("suppressed unhandled rejection").length - 1}`, errors: true, body: unfed.slice(-3000) });
+				if (unfed.trim()) feed({ source: "error-log", title: `Подавленные ошибки расширений с прошлого раза — ${(unfed.match(/suppressed unhandled rejection/g) ?? []).length}`, errors: true, body: unfed.slice(-3000) });
 			}
 		}
-		// 4. Startup "Extension issues": pi-loadcheck.mjs runs in a separate process before pi starts; wait briefly for it.
+		// A resume scheduled before a restart is still due: carry it over (or drop it when it is long past).
+		if (state.pendingResume && state.pendingResume.at > Date.now() - 12 * 60 * 60 * 1000) scheduleResume({ ...state.pendingResume, at: Math.max(state.pendingResume.at, Date.now() + 30_000) });
+		else if (state.pendingResume) persistResume(null);
+		if (state.pendingGuard && state.pendingGuard.at > Date.now() - 12 * 60 * 60 * 1000) scheduleGuard({ ...state.pendingGuard, at: Math.max(state.pendingGuard.at, Date.now() + 30_000) });
+		else if (state.pendingGuard) persistGuard(null);
+		// 3. Startup "Extension issues": pi-loadcheck.mjs runs in a separate process before pi starts; wait briefly for it.
 		for (let waited = 0; waited < 15000; waited += 1000) {
 			const issues = readJson<LoadIssues | null>(loadIssuesFile(), null);
 			const ts = issues?.ts ? Date.parse(issues.ts) : 0;
@@ -163,7 +232,7 @@ export default function (pi: ExtensionAPI): void {
 				const errors = (issues.errors ?? []).map((e) => (typeof e === "string" ? e : `${e.path ?? "?"}: ${e.error ?? ""}`));
 				const warnings = (issues.warnings ?? []).map((w) => (typeof w === "string" ? w : `${w.path ?? "?"}: ${w.warning ?? ""}`));
 				if (errors.length || warnings.length) {
-					feed({ source: "load", title: `Extension load issues: ${errors.length} errors, ${warnings.length} warnings`, errors: errors.length > 0, body: [...errors.map((e) => `ERROR: ${e}`), ...warnings.map((w) => `Warning: ${w}`)].join("\n").slice(0, 3000) });
+					feed({ source: "load", title: `Ошибки загрузки расширений: ${errors.length}, предупреждения: ${warnings.length}`, errors: errors.length > 0, body: [...errors.map((e) => `ОШИБКА: ${e}`), ...warnings.map((w) => `Предупреждение: ${w}`)].join("\n").slice(0, 3000) });
 				}
 				break;
 			}
@@ -187,60 +256,105 @@ export default function (pi: ExtensionAPI): void {
 		} catch {
 			/* best effort */
 		}
-		feed({ source: "unhandledRejection", title: `Extension error suppressed: ${stack.split("\n")[0].slice(0, 120)}`, errors: true, body: stack.slice(0, 2500) });
+		feed({ source: "unhandledRejection", title: `Ошибка расширения подавлена: ${stack.split("\n")[0].slice(0, 120)}`, errors: true, body: stack.slice(0, 2500) });
 	});
 
 	// ---- Resurrect: a turn that died from a provider error is resumed in time, not only reported ----------------------------
 	let resumeTimer: ReturnType<typeof setTimeout> | null = null;
 	let lastRunError: { message: string; at: number } | null = null;
 
-	function persistResume(pending: PendingResume | null): void {
+	const persistResume = (pending: PendingResume | null): void => {
 		state = { ...state, pendingResume: pending };
 		writeState(state);
-	}
-	function clearResumeTimer(): void {
+	};
+	const clearResumeTimer = (): void => {
 		if (resumeTimer) clearTimeout(resumeTimer);
 		resumeTimer = null;
-	}
+	};
+	// While a goal owns the loop, pi-goal does the recovering; resilience stands guard past a deadline and wakes a goal that stayed stuck.
+	let guardTimer: ReturnType<typeof setTimeout> | null = null;
+	const clearGuardTimer = (): void => {
+		if (guardTimer) clearTimeout(guardTimer);
+		guardTimer = null;
+	};
+	const persistGuard = (guard: Guard | null): void => {
+		state = { ...state, pendingGuard: guard };
+		writeState(state);
+	};
+	const scheduleGuard = (guard: Guard): void => {
+		clearGuardTimer();
+		persistGuard(guard);
+		const wait = Math.min(Math.max(1000, guard.at - Date.now()), 2 ** 31 - 1); // a far-future provider hint must not overflow the 32-bit timer
+		guardTimer = setTimeout(() => {
+			guardTimer = null;
+			const entries = currentCtx ? (currentCtx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>) : [];
+			const current = lastGoalState(entries);
+			if (!current || current.updatedAt !== guard.updatedAt || current.status === "complete") {
+				logLine(`goal guard: the goal moved on (${current?.status ?? "none"}), nothing to do`);
+				persistGuard(null);
+				return;
+			}
+			logLine(`goal guard: the goal is still ${current.status} past the deadline (${guard.kind}: ${guard.reason.slice(0, 160)}), waking it with /goal resume`);
+			notify(currentCtx, `resilience: цель всё ещё ${current.status} после сбоя (${guard.kind}) — будлю через /goal resume`, "warning");
+			try {
+				pi.sendUserMessage("/goal resume", { expandPromptTemplates: true });
+			} catch {
+				/* stale pi object */
+			}
+			persistGuard(null);
+		}, wait);
+		notify(currentCtx, `resilience: ход оборвался (${guard.kind}); цель ${guard.status} — восстановление ведёт pi-goal, страховка на ${new Date(guard.at).toTimeString().slice(0, 5)}`, "warning");
+	};
 
-	/** A 429 with a reset time is the long case; timeouts and 5xx are the short case; everything else is not retried. */
-	function classify(message: string): { kind: "limit" | "transient" | "none"; firstAt: number } {
+	/** A 429 with a reset time is the long case; timeouts, 5xx and name-resolution failures are the short case;
+	 *  auth and bad-request errors are not retried. DNS counts as transient: 05.12 06:30 the provider answered
+	 *  `Connection error.: getaddrinfo ENOTFOUND api.z.ai` after Windows DNS-Client 1014 (every configured server
+	 *  silent for ~30 s); the old marker list had no DNS words, so the turn died without a resume. */
+	const FATAL_MARKERS = ["invalid api key", "unauthorized", "authentication error", "bad request"];
+	const TRANSIENT_MARKERS = [
+		"timeout", "timed out", "econnreset", "econnrefused", "etimedout", "fetch failed", "network", "socket hang up",
+		"502", "503", "504", "overloaded",
+		// name resolution and generic transport failures: Node DNS errors reach us as text, not as codes
+		"enotfound", "getaddrinfo", "eai_again", "eai_noname", "dns", "connection error",
+		"econnaborted", "ehostunreach", "enetunreach", "ehostdown", "enetdown", "epipe",
+	];
+	const classify = (message: string): { kind: "limit" | "transient" | "none"; firstAt: number } => {
 		const lower = message.toLowerCase();
 		if (lower.includes("429") || lower.includes("usage limit") || lower.includes("rate limit")) {
 			const marker = "reset at ";
 			const start = message.indexOf(marker);
 			const parts = start >= 0 ? message.slice(start + marker.length, start + marker.length + 19).split(/[- :]/).map(Number) : [];
-			// Z.ai prints the reset time in UTC+8; a wrong zone only costs extra 20-minute waits.
+			// The provider prints the reset time in its own zone (UTC+8); a wrong guess only costs an extra 20-minute wait.
 			const parsed = parts.length >= 6 && parts.every(Number.isFinite) ? Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3] - 8, parts[4], parts[5]) : NaN;
 			return { kind: "limit", firstAt: Number.isFinite(parsed) ? Math.max(parsed, Date.now()) + 60_000 : Date.now() + 10 * 60_000 };
 		}
-		const transient = ["timeout", "timed out", "econnreset", "econnrefused", "etimedout", "fetch failed", "network", "socket hang up", "502", "503", "504", "overloaded"];
-		return transient.some((t) => lower.includes(t)) ? { kind: "transient", firstAt: Date.now() + 60_000 } : { kind: "none", firstAt: 0 };
-	}
+		if (FATAL_MARKERS.some((t) => lower.includes(t))) return { kind: "none", firstAt: 0 };
+		return TRANSIENT_MARKERS.some((t) => lower.includes(t)) ? { kind: "transient", firstAt: Date.now() + 60_000 } : { kind: "none", firstAt: 0 };
+	};
 
-	function scheduleResume(pending: PendingResume): void {
+	const scheduleResume = (pending: PendingResume): void => {
 		clearResumeTimer();
 		persistResume(pending);
-		const wait = Math.max(1000, pending.at - Date.now());
+		const wait = Math.min(Math.max(1000, pending.at - Date.now()), 2 ** 31 - 1); // a far-future provider hint must not overflow the 32-bit timer
 		resumeTimer = setTimeout(() => {
 			resumeTimer = null;
-			const what = pending.kind === "limit" ? "usage limit (429)" : "transient provider error";
-			notify(currentCtx, `resilience: retrying the turn — ${what}; attempt ${pending.attempts}`, "info");
+			const what = pending.kind === "limit" ? "лимит использования тарифа (429)" : "временная ошибка провайдера";
+			notify(currentCtx, `resilience: повтор хода — ${what}; попытка ${pending.attempts}`, "info");
 			try {
-				pi.sendMessage({ customType: "resume", content: `**Continue** — the previous turn died (${what}: ${pending.reason.slice(0, 300)}). Finish the unfinished steps from where you stopped; re-read the last session entries if needed.`, display: true, details: { kind: pending.kind, attempts: pending.attempts } }, { triggerTurn: true, deliverAs: "steer" });
+				pi.sendMessage({ customType: "resume", content: `**Продолжай** — предыдущий ход оборвался (${what}: ${pending.reason.slice(0, 300)}). Закончи незавершённые шаги с того места, где остановился; если нужно, перечитай последние записи сессии.`, display: true, details: { kind: pending.kind, attempts: pending.attempts } }, { triggerTurn: true, deliverAs: "steer" });
 			} catch {
 				/* stale pi object */
 			}
 		}, wait);
-		notify(currentCtx, `resilience: the turn died (${pending.kind}); continuation scheduled for ${clock(pending.at)} (attempt ${pending.attempts})`, "warning");
-	}
+		notify(currentCtx, `resilience: ход оборвался (${pending.kind}); продолжение назначено на ${new Date(pending.at).toTimeString().slice(0, 5)} (попытка ${pending.attempts})`, "warning");
+	};
 
 	pi.on("agent_end", (event: { messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }> }) => {
 		const last = [...(event.messages ?? [])].reverse().find((m) => m.role === "assistant");
 		lastRunError = last?.stopReason === "error" && last.errorMessage ? { message: last.errorMessage, at: Date.now() } : null;
 	});
 
-	pi.on("agent_settled", (event: { aborted?: boolean }) => {
+	pi.on("agent_settled", (event: { aborted?: boolean }, ctx: ExtensionContext) => {
 		if (event.aborted || !lastRunError) {
 			// A clean settle, or a user abort, ends any resurrection cycle the user has taken over.
 			if (!lastRunError && state.pendingResume) {
@@ -254,7 +368,17 @@ export default function (pi: ExtensionAPI): void {
 		lastRunError = null;
 		const { kind, firstAt } = classify(error.message);
 		if (kind === "none") {
-			feed({ source: "provider", title: `The turn died with an error that is not auto-resumed: ${error.message.slice(0, 120)}`, errors: false, body: error.message.slice(0, 1500) });
+			feed({ source: "provider", title: `Ход оборвался ошибкой без авто-продолжения: ${error.message.slice(0, 120)}`, errors: false, body: error.message.slice(0, 1500) });
+			return;
+		}
+		const goal = lastGoalState(ctx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>);
+		if (decideResume(goal) === "yield") {
+			// pi-goal owns the loop: its recovery or continuation handles the error; resilience only stands guard past a deadline.
+			if (state.pendingResume) {
+				clearResumeTimer();
+				persistResume(null);
+			}
+			scheduleGuard({ at: Math.max(firstAt, Date.now()) + GUARD_MARGIN_MS, kind, reason: error.message, updatedAt: goal?.updatedAt ?? 0, status: goal?.status ?? "unknown" });
 			return;
 		}
 		const signature = `${kind}|${error.message.slice(0, 160)}`;
@@ -262,7 +386,7 @@ export default function (pi: ExtensionAPI): void {
 		const attempts = (previous?.attempts ?? 0) + 1;
 		const cap = kind === "limit" ? 12 : 4;
 		if (attempts > cap) {
-			feed({ source: "provider", title: `Auto-resume exhausted (${attempts - 1} attempts): ${error.message.slice(0, 120)}`, errors: true, body: error.message.slice(0, 1500) });
+			feed({ source: "provider", title: `Авто-продолжение исчерпано (${attempts - 1} попыток): ${error.message.slice(0, 120)}`, errors: true, body: error.message.slice(0, 1500) });
 			persistResume(null);
 			return;
 		}
@@ -271,16 +395,98 @@ export default function (pi: ExtensionAPI): void {
 		scheduleResume({ at, kind, reason: error.message, attempts, signature });
 	});
 
+	// ---- Self-service reload: the agent presses the button itself --------------------------------------------
+	// pi cannot reload while the agent runs, and tools do not get a command ctx: the tool records the request and ends
+	// the run; after the agent settles the command below runs ctx.reload() (the /reload flow). Switchable.
+	pi.registerCommand("resilience-reload", {
+		description: "Reload extensions, skills, prompts, themes and context files (the /reload flow)",
+		handler: async (_args, ctx) => {
+			await ctx.reload();
+			return;
+		},
+	});
+	pi.registerTool({
+		name: "reload",
+		label: "Reload",
+		description: "Reload extensions, skills, prompts and context files after this response ends, the same flow as /reload. Use it at the end of a turn that changed extension code on disk, when the live tool schema is older than the code; check the live schema with describeTool first to avoid needless reloads. Switch: /resilience reload on|off.",
+		promptSnippet: "Self-service /reload after this turn (extensions, skills, prompts, context files)",
+		promptGuidelines: ["Use reload once a turn has shipped an extension change and the live schema lags behind the code on disk; the reload happens after the agent settles, so finish the turn right after calling it."],
+		parameters: Type.Object({}),
+		async execute() {
+			if (state.reloadEnabled === false) return { content: [{ type: "text", text: "reload is switched off; /resilience reload on enables it" }], details: {}, terminate: false };
+			reloadRequested = true;
+			(globalThis as Record<symbol, boolean>)[Symbol.for("pi.resilience.reloadPending")] = true;
+			// The voice extension lets the answer that is being spoken finish instead of stopping playback at the reload.
+			(globalThis as Record<symbol, boolean>)[Symbol.for("pi.resilience.reloadPending")] = true;
+			return { content: [{ type: "text", text: "Reload requested: pi reloads after this response." }], details: {}, terminate: true };
+		},
+	});
+	pi.on("agent_settled", () => {
+		if (!reloadRequested) return;
+		reloadRequested = false;
+		try {
+			pi.sendUserMessage("/resilience-reload", { expandPromptTemplates: true });
+		} catch {
+			/* stale pi object */
+		}
+	});
+
 	const report = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
+		if (args.trim() === "reload off") {
+			state = { ...state, reloadEnabled: false };
+			writeState(state);
+			notify(ctx, "resilience: самоперезагрузка ВЫКЛ (/resilience reload on — включить)");
+			return;
+		}
+		if (args.trim() === "reload on") {
+			state = { ...state, reloadEnabled: true };
+			writeState(state);
+			notify(ctx, "resilience: самоперезагрузка ВКЛ");
+			return;
+		}
+		if (args.trim() === "reload now") {
+			reloadRequested = true;
+			(globalThis as Record<symbol, boolean>)[Symbol.for("pi.resilience.reloadPending")] = true;
+			notify(ctx, "resilience: перезагрузка после этого хода");
+			return;
+		}
+		if (args.trim() === "remind" || args.trim().startsWith("remind ")) {
+			const rest = args.trim().slice(6).trim();
+			if (rest === "list" || rest === "") {
+				const reminders = readJson<Reminder[]>(remindersFile(), []);
+				notify(ctx, reminders.length ? reminders.map((r) => `${r.at}${r.delivered ? " (delivered " + r.delivered.slice(0, 10) + ")" : ""}: ${r.text}`).join("\n") : "resilience: напоминаний нет; /resilience remind <YYYY-MM-DD> <текст>");
+				return;
+			}
+			const sp = rest.indexOf(" ");
+			const at = sp > 0 ? rest.slice(0, sp) : "";
+			const text = sp > 0 ? rest.slice(sp + 1).trim() : "";
+			const validDate = at.length === 10 && at[4] === "-" && at[7] === "-" && !Number.isNaN(Date.parse(at));
+			if (!validDate || !text) {
+				notify(ctx, "Usage: /resilience remind <YYYY-MM-DD> <текст>  |  remind list");
+				return;
+			}
+			const reminders = readJson<Reminder[]>(remindersFile(), []);
+			reminders.push({ at, text });
+			try {
+				writeFileSync(remindersFile(), JSON.stringify(reminders, null, 1), "utf-8");
+				notify(ctx, `resilience: напоминание на ${at} записано`);
+			} catch (error) {
+				notify(ctx, `resilience: не записать напоминание (${error instanceof Error ? error.message : String(error)})`, "error");
+			}
+			return;
+		}
 		if (args.trim() === "resume cancel") {
 			clearResumeTimer();
 			persistResume(null);
-			notify(ctx, "resilience: scheduled continuation cancelled");
+			clearGuardTimer();
+			persistGuard(null);
+			notify(ctx, "resilience: авто-продолжение отменено");
 			return;
 		}
 		if (args.trim() === "resume") {
 			const p = state.pendingResume;
-			notify(ctx, p ? `resilience: continuation scheduled for ${clock(p.at)} (${p.kind}, attempt ${p.attempts}); /resilience resume cancel to cancel` : "resilience: nothing scheduled");
+			const g = state.pendingGuard;
+			notify(ctx, (p ? `resilience: продолжение назначено на ${new Date(p.at).toTimeString().slice(0, 5)} (${p.kind}, попытка ${p.attempts}); /resilience resume cancel — отменить` : "resilience: ничего не запланировано") + (g ? `; страховка цели на ${new Date(g.at).toTimeString().slice(0, 5)} (${g.kind})` : ""));
 			return;
 		}
 		if (args.trim() === "crash-test") {
@@ -297,5 +503,5 @@ export default function (pi: ExtensionAPI): void {
 		notify(ctx, lines.join("\n"));
 	};
 	pi.registerCommand("crashes", { description: "Crash records pi kept (last 5) and the resilience state", handler: report });
-	pi.registerCommand("resilience", { description: "Resilience state and feeds. `crash-test` crashes pi on purpose in 3 s; `resume` shows the scheduled continuation, `resume cancel` cancels it", handler: report });
+	pi.registerCommand("resilience", { description: "Resilience state and feeds. `crash-test` crashes pi on purpose in 3 s to exercise the supervisor and the crash feed", handler: report });
 }
