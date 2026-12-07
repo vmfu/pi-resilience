@@ -173,6 +173,8 @@ export interface CriticVerdict {
 	/** How many critic runs produced the same finding kinds for this stamp: the second one is a question for the operator. */
 	runs: number;
 	ts: string;
+	/** Consecutive not_ok verdicts (reset by an ok); at CRITIC_STREAK_CAP the tool refuses to run again without force. */
+	streak?: number;
 	/** steering_check results recorded when the critic ran: one per repository it looked at (the plan's and the session's). */
 	steering?: Array<{ repo: string; errors: number; warnings: number; unavailable?: boolean }>;
 }
@@ -353,6 +355,29 @@ const currentStamp = (ctx: ExtensionContext): { stamp: string; objective: string
 	const repo = planPath ? runGit(dirname(planPath), ["rev-parse", "--show-toplevel"]) ?? dirname(planPath) : ctx.cwd;
 	return { stamp: criticStamp(objective, planText, runGit(repo, ["rev-parse", "HEAD"])), objective, planPath, planText, repo };
 };
+/** A follow-up review: the previous findings against the current state, one sonic test, a small budget. */
+export function followUpTask(input: { planPath: string | null; objective: string; repo: string; log: string; findings: CriticFinding[]; report: string }): string {
+	return [
+		"Follow-up review of a plan after a not_ok verdict.",
+		`Plan: ${input.planPath ?? "(no plan file)"}`,
+		`Objective: ${input.objective}`,
+		`Repository: ${input.repo}`,
+		"Recent commits:" + NL + input.log,
+		input.report ? "The agent's report on the fixes:" + NL + input.report : "",
+		"The previous findings (verify each against the state as it is now; do not open new fronts unless a fix clearly broke something):" + NL + input.findings.map((f) => `- ${f.kind}: ${f.text}`).join(NL),
+		"Budget: at most 5 tool calls. Read the places the findings name, compare with the current files, run one quick sonic test on one finding if a number is involved, and answer with the protocol (STEERING and VERDICT lines; SONIC when you ran one).",
+	].filter(Boolean).join(NL + NL);
+}
+/** Consecutive not_ok verdicts: the third is a question for the operator, not another run. */
+export const CRITIC_STREAK_CAP = 3;
+export function nextStreak(previous: CriticVerdict | null, verdict: "ok" | "not_ok"): number {
+	if (verdict === "ok") return 0;
+	return previous && previous.verdict === "not_ok" ? (previous.streak ?? 1) + 1 : 1;
+}
+export function criticRefusal(verdict: CriticVerdict | null, force: boolean): string | null {
+	if (force || !verdict || verdict.verdict !== "not_ok" || (verdict.streak ?? 1) < CRITIC_STREAK_CAP) return null;
+	return `critic: ${verdict.streak} not_ok verdicts in a row for this goal — another run would cost ~15 model turns to find what the last three found: a systematic error in the plan, not a missed detail. Call goal_wait with the findings for the operator; a forced run needs the operator's decision (critic with force: true).`;
+}
 /** What the critic does about tests: analyse the attached results, then one quick independent check of its own. */
 export const CRITIC_TEST_RULES = "Test results: the agent's latest outputs are attached above when given — analyse them (do they cover the claims, do the counts match the table, does anything contradict the report); do not re-run the suites 1:1. Then run one quick independent check of your own design of a central claim, under a minute, from a different angle than the agent took, and report it as `SONIC|<claim>|<how>|<what it showed>`.";
 export function criticTask(input: { planPath: string | null; objective: string; repo: string; log: string; report: string; testResults: string }): string {
@@ -367,12 +392,13 @@ export function criticTask(input: { planPath: string | null; objective: string; 
 		CRITIC_TEST_RULES,
 	].filter(Boolean).join(NL + NL);
 }
-async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string, onStatus: (text: string | undefined) => void, steering: CriticVerdict["steering"] = undefined, testResults = ""): Promise<{ text: string; verdict: CriticVerdict | null }> {
+async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string, onStatus: (text: string | undefined) => void, steering: CriticVerdict["steering"] = undefined, testResults = "", followUp = false): Promise<{ text: string; verdict: CriticVerdict | null }> {
 	const events = await loadDelegationEvents();
 	const cur = currentStamp(ctx);
 	if (!cur.objective) return { text: "critic: no active /goal on this branch — nothing to review (pass the plan path in a goal, or review by hand)", verdict: null };
 	const log = runGit(cur.repo, ["log", "--oneline", "-n", "60"]) ?? "(git log unavailable)";
-	const task = criticTask({ planPath: cur.planPath, objective: cur.objective, repo: cur.repo, log, report, testResults });
+	const previousForTask = readVerdict();
+	const task = followUp && previousForTask?.verdict === "not_ok" ? followUpTask({ planPath: cur.planPath, objective: cur.objective, repo: cur.repo, log, findings: previousForTask.findings, report }) : criticTask({ planPath: cur.planPath, objective: cur.objective, repo: cur.repo, log, report, testResults });
 	const requestId = randomUUID();
 	const request = {
 		requestId,
@@ -407,11 +433,11 @@ async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string
 			const parsed = parseCritic(text);
 			const previous = readVerdict();
 			const sameKinds = previous && previous.stamp === cur.stamp && previous.verdict === "not_ok" && previous.findings.map((f) => f.kind).join(",") === parsed.findings.map((f) => f.kind).join(",");
-			const verdict: CriticVerdict = { stamp: cur.stamp, verdict: parsed.verdict, findings: parsed.findings, runs: parsed.verdict === "not_ok" && sameKinds ? previous.runs + 1 : 1, ts: new Date().toISOString(), ...(steering?.length ? { steering } : {}) };
+			const verdict: CriticVerdict = { stamp: cur.stamp, verdict: parsed.verdict, findings: parsed.findings, runs: parsed.verdict === "not_ok" && sameKinds ? previous.runs + 1 : 1, ts: new Date().toISOString(), streak: nextStreak(previous, parsed.verdict), ...(steering?.length ? { steering } : {}) };
 			writeVerdict(verdict);
 			const usage = response.usage;
 			const meta = `${response.status} · ${usage?.turns ?? "?"} turns · ${usage?.toolCalls ?? "?"} tool calls · ${((usage?.input ?? 0) + (usage?.output ?? 0)).toLocaleString("en-US")} tokens · ${Math.round((Date.now() - started) / 1000)} s`;
-			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: the critic approved this plan state"] : []), ...(verdict.steering ?? []).map((s) => "- steering: " + s.repo + ": " + (s.unavailable ? "steering_check unavailable" + "" : `${s.errors} errors, ${s.warnings} warnings`)), ...parsed.notes.map((n) => `- critic: ${n}`), "", meta].join(NL), verdict });
+			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: the critic approved this plan state"] : []), ...(verdict.steering ?? []).map((s) => "- steering: " + s.repo + ": " + (s.unavailable ? "steering_check unavailable" + "" : `${s.errors} errors, ${s.warnings} warnings`)), ...parsed.notes.map((n) => `- critic: ${n}`), ...(parsed.verdict === "not_ok" ? ["", "Before calling again: fix each finding's class across the plan, not the instance (grep for the pattern); re-audit for forward references and numbers without a source — steering_check flags ticked promises since pi-cartograph 0.2.5; then call critic with followUp: true (a delta review, at most 5 calls). Two more not_ok verdicts in a row and the tool refuses: goal_wait with the findings for the operator."] : []), "", meta].join(NL), verdict });
 		});
 		pi.events.emit(events.REQUEST, request);
 	});
@@ -716,15 +742,17 @@ export default function (pi: ExtensionAPI): void {
 		description: "One bounded review of the plan and its evidence table by the `critic` subagent (glm-5.4 in a fresh context, at most 20 tool calls): every row against the real state, findings as `kind: text`, then VERDICT ok or not_ok. goal_complete stays blocked until this tool records ok for the current plan state; call it once more after fixing. Switch: /resilience critic on|off.",
 		promptSnippet: "Bounded plan review before goal_complete",
 		promptGuidelines: ["Call critic before goal_complete: the gate stays shut without a fresh ok verdict; fix what it finds, call it once more, and if the same finding repeats call goal_wait with the question for the operator."],
-		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })), testResults: Type.Optional(Type.String({ description: "The latest test outputs (summaries with counts); the critic analyses them instead of re-running the suites" })) }),
+		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })), testResults: Type.Optional(Type.String({ description: "The latest test outputs (summaries with counts); the critic analyses them instead of re-running the suites" })), followUp: Type.Optional(Type.Boolean({ description: "A delta review after a not_ok: verify the previous findings against the current state, one sonic test, at most 5 tool calls" })), force: Type.Optional(Type.Boolean({ description: "Run even after three not_ok verdicts in a row — only by the operator's decision" })) }),
 		async execute(_id, raw, signal, _onUpdate, ctx) {
 			if (state.criticEnabled === false) return { content: [{ type: "text", text: "critic is switched off; /resilience critic on enables it" }], details: {}, terminate: false };
-			const p = (raw ?? {}) as { report?: string; testResults?: string };
+			const p = (raw ?? {}) as { report?: string; testResults?: string; followUp?: boolean; force?: boolean };
+			const refusal = criticRefusal(readVerdict(), !!p.force);
+			if (refusal) return { content: [{ type: "text", text: refusal }], details: {}, isError: true };
 			// steering_check of the plan's repository and of the session's, recorded with the verdict: the completion gate reads it
 			const cur = currentStamp(ctx);
 			const steering: NonNullable<CriticVerdict["steering"]> = [];
 			for (const repo of [...new Set([cur.repo, ctx.cwd])]) steering.push((await requestSteeringCheck(pi, repo)) ?? { repo, errors: -1, warnings: -1, unavailable: true });
-			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined), steering, p.testResults ?? "");
+			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined), steering, p.testResults ?? "", !!p.followUp);
 			logLine(`critic: ${r.verdict ? `${r.verdict.verdict} run ${r.verdict.runs}` : "no verdict"}`);
 			// heard in the critic's voice, and the findings filed as a lessons draft for the agent to edit
 			if (r.text) pi.events.emit("pi-voice/announce", { kind: "verdict", text: verdictSpeech(r.text) });

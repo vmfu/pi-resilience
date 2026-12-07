@@ -1,6 +1,6 @@
 {
 	"name": "pi-resilience",
-	"version": "0.2.7",
+	"version": "0.2.8",
 	"description": "Crash recovery, error feedback and quota recovery for pi coding-agent sessions: survive a crash and reopen the same session, hand every error to the agent as a message, resume turns killed by provider limits or network outages, yield to an active goal and guard it, reload pi on request, show dated reminders.",
 	"type": "module",
 	"license": "MIT",

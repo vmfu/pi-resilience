@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.8 - 2026-12-07
+
+- `critic` with `followUp: true`: a delta review after a not_ok — the previous findings against the current state, one sonic test, at most 5 tool calls (`followUpTask`); a not_ok answer ends with the rule for the agent (fix the class, not the instance; re-audit; follow up).
+- The streak of consecutive not_ok verdicts is kept (`streak`); at three the tool refuses another run without `force: true` — `goal_wait` with the findings for the operator (`nextStreak`, `criticRefusal`, `CRITIC_STREAK_CAP`). The critic agent reads in batches, sweeps every task for the class of its first finding and enumerates what a wrong number should count.
+- `test/goal-guard.test.mjs`: 87 assertions.
+
 ## 0.2.7 - 2026-12-07
 
 - Critic budget: the `critic` tool takes `testResults` (the agent's latest test outputs) and attaches them to the task; the critic analyses them instead of re-running the suites 1:1, and designs one quick independent check of a central claim of its own (a "sonic test", under a minute, from a different angle) reported as `SONIC|claim|how|what it showed`; the critic agent allows one shell command up to three minutes. `criticTask` and `CRITIC_TEST_RULES` exported; 84 assertions.
