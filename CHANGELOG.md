@@ -2,6 +2,7 @@
 
 ## 0.2.4 - 2026-12-07
 
+- Commit gate reads the directory the way agents type it: the last `cd <dir>` before `git commit`, `git -C` with single or double quotes, and MSYS paths (`/f/Projects/x`) converted for node; before, `cd '<repo>' && git commit` slipped past the gate silently. `commitDirectory` exported; 71 assertions.
 - Commit gate: a `bash` call that runs `git commit` in a directory with a steering root (`.pi/steering/` with markdown) first asks `steering_check` over the event bus (`pi-cartograph/steering-check`); errors block the call with the violation list and the two explicit ways out — an `allow` rule in the structure block or `[steering-allow: reason]` in the commit message (logged). Silent without a steering root; never blocks on its own failure; `git -C <dir>` honoured. Switch: `/resilience steering on|off`.
 - Completion gate: `goal_complete` also needs the critic's verdict to carry a clean `steering_check` of the plan's repository and of the session's (recorded by the `critic` tool when it runs); a verdict recorded while the check was unavailable says so.
 - `critic` runs steering_check itself (deterministic, no model call) and reports `STEERING|clean` or `STEERING|violations|...`; the critic agent gets `steering_check` in its tools.

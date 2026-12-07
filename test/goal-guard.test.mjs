@@ -246,6 +246,16 @@ assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: 'git com
 assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: "git commit -m x" } }, commitCtx(plain))) === undefined, "commit gate wiring: no steering root, no gate");
 assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: `git -C "${rootRepo}" commit -m x` } }, commitCtx(plain)))?.block === true, "commit gate wiring: git -C is honoured");
 assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: "ls" } }, commitCtx(rootRepo))) === undefined, "commit gate wiring: other bash commands untouched");
+// the forms an agent really types: cd into the repository, MSYS paths, single quotes, spaces in the path
+const { commitDirectory } = mod;
+const drive = rootRepo.slice(0, 1).toLowerCase();
+const msysRoot = "/" + drive + rootRepo.slice(2).replace(/\\/g, "/");
+assert(commitDirectory(`cd '${msysRoot}' && git add -A && git commit -m x`, "F:/Projects/test") === resolve(rootRepo), `commit directory: the last cd before git commit, MSYS form and single quotes (${msysRoot})`);
+assert(commitDirectory('cd "F:/elsewhere" && cd "' + rootRepo.replace(/\\/g, "/") + '" && git commit -m x', "F:/Projects/test") === resolve(rootRepo), "commit directory: the last of several cd commands wins");
+assert(commitDirectory(`git -C '${msysRoot}' commit -m x`, "F:/Projects/test") === resolve(rootRepo), "commit directory: git -C with single quotes and an MSYS path");
+assert(commitDirectory("git commit -m x", "F:/Projects/test") === "F:/Projects/test".replace(/\\/g, "\\\\"), "commit directory: no cd and no -C means the session's directory");
+const viaCd = await toolCallHandlers[0]({ toolName: "bash", input: { command: `cd '${msysRoot}' && git add -A && git commit -m x` } }, commitCtx(plain));
+assert(viaCd?.block === true, "commit gate wiring: `cd <repo> && git commit` from another directory is caught");
 rmSync(rootRepo, { recursive: true, force: true });
 rmSync(plain, { recursive: true, force: true });
 console.log(`elapsed ${Math.round((Date.now() - started) / 1000)} s`);

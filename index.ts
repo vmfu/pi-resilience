@@ -259,8 +259,24 @@ const hasSteeringRoot = (dir: string): boolean => {
 	}
 };
 const COMMIT_RE = /\bgit\b[^\n;&|]*\bcommit\b/;
-const GIT_DIR_RE = /\bgit\s+-C\s+("[^"]+"|\S+)/;
+const GIT_DIR_RE = /\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/;
+/** Every `cd <dir>` before the commit; the last one wins when `git -C` is absent. */
+const CD_RE = /(?:^|&&\s*|;\s*|\n\s*)cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*(?=&&|;|\n|$)/g;
 const ALLOW_TAG_RE = /\[steering-allow:[^\]]*\]/;
+/** The bash tool hands MSYS paths (`/f/Projects/x`); node cannot resolve them. */
+const msysToWindows = (p: string): string => {
+	const m = /^\/([a-zA-Z])\/(.*)$/.exec(p);
+	return m ? `${m[1].toUpperCase()}:/${m[2]}` : p;
+};
+/** The directory a commit command works in: `git -C`, else the last `cd` before `git commit`, else the session's. */
+export function commitDirectory(command: string, cwd: string): string {
+	const gitC = GIT_DIR_RE.exec(command);
+	if (gitC) return resolve(cwd, msysToWindows(gitC[1] ?? gitC[2] ?? gitC[3] ?? "."));
+	const gitAt = command.search(/\bgit\b/);
+	let last: string | null = null;
+	for (const m of command.slice(0, gitAt >= 0 ? gitAt : command.length).matchAll(CD_RE)) last = m[1] ?? m[2] ?? m[3] ?? null;
+	return last ? resolve(cwd, msysToWindows(last)) : cwd;
+}
 type SteeringCheck = Awaited<ReturnType<typeof requestSteeringCheck>>;
 /** Pure decision of the commit gate: silent without a steering root, never blocks on its own failure, lists the violations and the two explicit ways out. */
 export function commitGateDecision(command: string | undefined, hasRoot: boolean, check: SteeringCheck, enabled: boolean): { block: boolean; reason: string; log?: string } {
@@ -673,8 +689,7 @@ export default function (pi: ExtensionAPI): void {
 			// the commit gate: `git commit` in a directory with a steering root runs steering_check first (deterministic, no model calls)
 			const command = event.input?.command;
 			if (typeof command !== "string" || !COMMIT_RE.test(command)) return undefined;
-			const dirArg = GIT_DIR_RE.exec(command)?.[1];
-			const dir = dirArg ? resolve(ctx.cwd, dirArg.replace(/^"|"$/g, "")) : ctx.cwd;
+			const dir = commitDirectory(command, ctx.cwd);
 			if (!hasSteeringRoot(dir)) return undefined;
 			const decision = commitGateDecision(command, true, await requestSteeringCheck(pi, dir), state.steeringGate !== false);
 			if (decision.log) logLine(decision.log);
