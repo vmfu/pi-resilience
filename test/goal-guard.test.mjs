@@ -119,6 +119,20 @@ await fire("agent_settled", { aborted: false }, ctx);
 let st = stateNow();
 assert(!st.pendingResume, "yield: resilience schedules no resume of its own");
 assert(st.pendingGuard && st.pendingGuard.updatedAt === 42 && st.pendingGuard.kind === "limit", "yield: a guard is set for the stuck goal");
+// The usage hint service: pi-goal reads a reset hint only from the public usage bus (without a service it polls every 15 minutes); resilience answers with the printed time.
+ctx.sessionManager.getSessionId = () => "s1";
+ctx.model = { provider: "zai", id: "glm-5.4", name: "GLM-5.4" };
+const ask = (channel, extra) => new Promise((resolve) => { const h = (bus.listeners.get(channel) ?? [])[0]; assert(typeof h === "function", `${channel} handler registered on the event bus`); h({ session: ctx.sessionManager, sessionId: "s1", respond: (r) => { resolve(r); return true; }, ...extra }); });
+const caps = await ask("usage:capabilities:v1", {});
+assert(caps?.status === "ready" && caps.supported === true && caps.measurements.join() === "reset-time", "usage hint: capabilities report reset-time support for zai");
+const hint = await ask("usage:query:v1", { refresh: true });
+const expectedReset = Date.parse(resetAt.replace(" ", "T") + "+08:00");
+assert(hint?.status === "ready" && hint.report?.buckets?.[0]?.resetsAt === expectedReset && hint.report.buckets[0].modelKeys.join() === "glm-5.4,GLM-5.4" && hint.expiresAt === expectedReset, `usage hint: the reset time the provider printed (UTC+8), keyed to the current model (${hint?.report?.buckets?.[0]?.resetsAt} vs ${expectedReset})`);
+const other = await ask("usage:query:v1", { providerId: "openrouter" });
+assert(other?.status === "unavailable" && other.reason === "unsupported", "usage hint: another provider is unsupported, never a wrong hint");
+let foreignAnswered = false;
+(bus.listeners.get("usage:query:v1") ?? [])[0]({ session: {}, sessionId: "s2", respond: () => { foreignAnswered = true; return true; } });
+assert(!foreignAnswered, "usage hint: a request from another session is ignored");
 // The earliest sensible resume time is a minute after the error: the guard waits past it, so must the test.
 await sleep(62_000);
 assert(calls.some((c) => c[0] === "sendUserMessage" && c[1] === "/goal resume"), "guard: the goal that did not move is woken with /goal resume");
@@ -210,7 +224,14 @@ const fu = followUpTask({ planPath: "F:/x/plan.md", objective: "/goal do X", rep
 assert(/Follow-up review/.test(fu) && /- overclaim: the plan says 9/.test(fu) && /- breaks_docs: lessons teach 4 of 4/.test(fu) && /at most 5 tool calls/.test(fu) && !/do not re-run the suites 1:1/.test(fu), "follow-up task: the previous findings, the small budget, without the full-review rules");
 const nv = { stamp: "s", verdict: "not_ok", findings: [], runs: 1, ts: "" };
 assert(nextStreak(null, "not_ok") === 1 && nextStreak({ ...nv, streak: 2 }, "not_ok") === 3 && nextStreak({ ...nv, streak: 2 }, "ok") === 0 && nextStreak({ ...nv, verdict: "ok", streak: 0 }, "not_ok") === 1, "critic streak: counts consecutive not_ok, reset by ok");
-assert(CRITIC_STREAK_CAP === 3 && criticRefusal({ ...nv, streak: 2 }, false) === null && /3 not_ok verdicts in a row/.test(criticRefusal({ ...nv, streak: 3 }, false) ?? "") && criticRefusal({ ...nv, streak: 3 }, true) === null && criticRefusal({ ...nv, verdict: "ok", streak: 0 }, false) === null, "critic refusal: only at three in a row, lifted by force");
+assert(CRITIC_STREAK_CAP === 3 && criticRefusal({ ...nv, streak: 2 }, false) === null && /3 not_ok verdicts in a row/.test(criticRefusal({ ...nv, streak: 3 }, false) ?? "") && criticRefusal({ ...nv, streak: 3 }, true) === null && criticRefusal({ ...nv, verdict: "ok", streak: 0 }, false) === null, "critic refusal: outside a goal only at three in a row, lifted by an active goal or force");
+const fuHeld = followUpTask({ planPath: null, objective: "o", repo: "r", log: "l", findings: [{ kind: "overclaim", text: "x" }], report: "", previousText: "# Critic: not_ok" + NLx + NLx + "- overclaim: x" + NLx + "- critic: held by reading: Y1 — report line 14" + NLx + "- critic: NOT_CHECKED|Y2 live" + NLx + "- steering: F:/x: 0 errors" + NLx + "completed · 8 turns" });
+const heldPart = fuHeld.split("Verified and held")[1] ?? "";
+assert(/held by reading: Y1 — report line 14/.test(heldPart) && /NOT_CHECKED\|Y2 live/.test(heldPart) && !/steering: F:/.test(heldPart) && /at most 5 tool calls/.test(fuHeld), "follow-up task: the previous run's held list is its memory — held items and not-checked items, nothing else");
+const reqFull = mod.criticRequest({ objective: "o", planPath: null, repo: "r" }, "abcdef12-rest", "task", false);
+const reqDelta = mod.criticRequest({ objective: "o", planPath: null, repo: "r" }, "abcdef12-rest", "task", true);
+assert(reqFull.toolBudget.hard === 20 && reqFull.toolBudget.soft === 10 && reqFull.toolBudget.block === "*" && reqFull.model === undefined && reqFull.agent === "critic" && reqFull.context === "fresh", "critic request: soft 10, hard 20 with every tool blocked at the hard count, the default model");
+assert(reqDelta.toolBudget.hard === 6 && reqDelta.toolBudget.soft === 3 && reqDelta.model === "zai/glm-5.3-flash", "critic follow-up request: soft 3, hard 6, on the cheap model");
 branch = [{ type: "message", message: { role: "user", content: "please continue" } }, { type: "message", message: { role: "user", content: "/goal Execute the plan F:/x/plan.md to 3/3" } }];
 const gc = goalContext(branch);
 assert(gc.planPath === "F:/x/plan.md" && gc.objective.startsWith("/goal"), "goal context: the objective and its plan from the last /goal message");

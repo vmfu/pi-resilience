@@ -179,6 +179,15 @@ export interface CriticVerdict {
 	steering?: Array<{ repo: string; errors: number; warnings: number; unavailable?: boolean }>;
 }
 const verdictFile = (): string => join(agentDir(), "critic-verdict.json");
+/** The previous critic answer in full — its held list is the memory a follow-up starts from. */
+const criticTextFile = (): string => join(agentDir(), "critic-last.txt");
+const readCriticText = (): string => {
+	try {
+		return readFileSync(criticTextFile(), "utf-8");
+	} catch {
+		return "";
+	}
+};
 const readVerdict = (): CriticVerdict | null => {
 	try {
 		const v = JSON.parse(readFileSync(verdictFile(), "utf-8")) as CriticVerdict;
@@ -355,8 +364,9 @@ const currentStamp = (ctx: ExtensionContext): { stamp: string; objective: string
 	const repo = planPath ? runGit(dirname(planPath), ["rev-parse", "--show-toplevel"]) ?? dirname(planPath) : ctx.cwd;
 	return { stamp: criticStamp(objective, planText, runGit(repo, ["rev-parse", "HEAD"])), objective, planPath, planText, repo };
 };
-/** A follow-up review: the previous findings against the current state, one sonic test, a small budget. */
-export function followUpTask(input: { planPath: string | null; objective: string; repo: string; log: string; findings: CriticFinding[]; report: string }): string {
+/** A follow-up review: the previous findings and what the previous run already held, against the current state; one sonic test; a small budget. */
+export function followUpTask(input: { planPath: string | null; objective: string; repo: string; log: string; findings: CriticFinding[]; report: string; previousText?: string }): string {
+	const held = (input.previousText ?? "").split(NL).filter((l) => /^- critic: (held|NOT_CHECKED)/.test(l)).map((l) => l.slice(9)).join(NL);
 	return [
 		"Follow-up review of a plan after a not_ok verdict.",
 		`Plan: ${input.planPath ?? "(no plan file)"}`,
@@ -365,18 +375,38 @@ export function followUpTask(input: { planPath: string | null; objective: string
 		"Recent commits:" + NL + input.log,
 		input.report ? "The agent's report on the fixes:" + NL + input.report : "",
 		"The previous findings (verify each against the state as it is now; do not open new fronts unless a fix clearly broke something):" + NL + input.findings.map((f) => `- ${f.kind}: ${f.text}`).join(NL),
-		"Budget: at most 5 tool calls. Read the places the findings name, compare with the current files, run one quick sonic test on one finding if a number is involved, and answer with the protocol (STEERING and VERDICT lines; SONIC when you ran one).",
+		held ? "Verified and held by the previous run — do not verify again unless the report says these changed:" + NL + held.slice(0, 6000) : "",
+		"Budget: at most 5 tool calls (soft 3). Read the places the findings name, compare with the current files, run one quick sonic test on one finding if a number is involved, and answer with the protocol (STEERING and VERDICT lines; SONIC when you ran one).",
 	].filter(Boolean).join(NL + NL);
 }
-/** Consecutive not_ok verdicts: the third is a question for the operator, not another run. */
+/** The follow-up runs on the cheap model: it reads named places and compares. */
+export const CRITIC_FOLLOWUP_MODEL = "zai/glm-5.3-flash";
+/** Budgets of the two critic modes: the soft count is advice in the prompt, the hard count blocks the tools — then the verdict must come. */
+export function criticRequest(cur: { objective: string; planPath: string | null; repo: string }, requestId: string, task: string, followUp: boolean): Record<string, unknown> {
+	return {
+		requestId,
+		ownerRunId: `critic-${requestId.slice(0, 8)}`,
+		nodeId: "critic",
+		agent: CRITIC_AGENT,
+		task,
+		context: "fresh",
+		cwd: cur.repo,
+		result: { kind: "text" },
+		timeoutMs: 15 * 60 * 1000,
+		thinking: "medium",
+		...(followUp ? { model: CRITIC_FOLLOWUP_MODEL } : {}),
+		toolBudget: followUp ? { soft: 3, hard: 6, block: "*" } : { soft: 10, hard: 20, block: "*" },
+	};
+}
+/** Consecutive not_ok verdicts are kept; outside a goal the third stops further runs unless forced — in goal mode autonomy wins and the critic keeps running. */
 export const CRITIC_STREAK_CAP = 3;
 export function nextStreak(previous: CriticVerdict | null, verdict: "ok" | "not_ok"): number {
 	if (verdict === "ok") return 0;
 	return previous && previous.verdict === "not_ok" ? (previous.streak ?? 1) + 1 : 1;
 }
-export function criticRefusal(verdict: CriticVerdict | null, force: boolean): string | null {
-	if (force || !verdict || verdict.verdict !== "not_ok" || (verdict.streak ?? 1) < CRITIC_STREAK_CAP) return null;
-	return `critic: ${verdict.streak} not_ok verdicts in a row for this goal — another run would cost ~15 model turns to find what the last three found: a systematic error in the plan, not a missed detail. Call goal_wait with the findings for the operator; a forced run needs the operator's decision (critic with force: true).`;
+export function criticRefusal(verdict: CriticVerdict | null, allowed: boolean): string | null {
+	if (allowed || !verdict || verdict.verdict !== "not_ok" || (verdict.streak ?? 1) < CRITIC_STREAK_CAP) return null;
+	return `critic: ${verdict.streak} not_ok verdicts in a row and no active goal — another run would cost ~15 model turns to find what the last three found: a systematic error in the plan, not a missed detail. Fix the plan by hand or ask the operator; a forced run is critic with force: true.`;
 }
 /** What the critic does about tests: analyse the attached results, then one quick independent check of its own. */
 export const CRITIC_TEST_RULES = "Test results: the agent's latest outputs are attached above when given — analyse them (do they cover the claims, do the counts match the table, does anything contradict the report); do not re-run the suites 1:1. Then run one quick independent check of your own design of a central claim, under a minute, from a different angle than the agent took, and report it as `SONIC|<claim>|<how>|<what it showed>`.";
@@ -398,20 +428,9 @@ async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string
 	if (!cur.objective) return { text: "critic: no active /goal on this branch — nothing to review (pass the plan path in a goal, or review by hand)", verdict: null };
 	const log = runGit(cur.repo, ["log", "--oneline", "-n", "60"]) ?? "(git log unavailable)";
 	const previousForTask = readVerdict();
-	const task = followUp && previousForTask?.verdict === "not_ok" ? followUpTask({ planPath: cur.planPath, objective: cur.objective, repo: cur.repo, log, findings: previousForTask.findings, report }) : criticTask({ planPath: cur.planPath, objective: cur.objective, repo: cur.repo, log, report, testResults });
+	const task = followUp && previousForTask?.verdict === "not_ok" ? followUpTask({ planPath: cur.planPath, objective: cur.objective, repo: cur.repo, log, findings: previousForTask.findings, report, previousText: readCriticText() }) : criticTask({ planPath: cur.planPath, objective: cur.objective, repo: cur.repo, log, report, testResults });
 	const requestId = randomUUID();
-	const request = {
-		requestId,
-		ownerRunId: `critic-${requestId.slice(0, 8)}`,
-		nodeId: "critic",
-		agent: CRITIC_AGENT,
-		task: task,
-		context: "fresh",
-		cwd: cur.repo,
-		result: { kind: "text" },
-		timeoutMs: 15 * 60 * 1000,
-		thinking: "medium",
-	};
+	const request = criticRequest(cur, requestId, task, followUp && previousForTask?.verdict === "not_ok");
 	const started = Date.now();
 	return new Promise((resolve) => {
 		const stopUpdate = pi.events.on(events.UPDATE, (payload: unknown) => {
@@ -431,13 +450,18 @@ async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string
 				return;
 			}
 			const parsed = parseCritic(text);
+			try {
+				writeFileSync(criticTextFile(), text, "utf-8");
+			} catch {
+				/* best effort */
+			}
 			const previous = readVerdict();
 			const sameKinds = previous && previous.stamp === cur.stamp && previous.verdict === "not_ok" && previous.findings.map((f) => f.kind).join(",") === parsed.findings.map((f) => f.kind).join(",");
 			const verdict: CriticVerdict = { stamp: cur.stamp, verdict: parsed.verdict, findings: parsed.findings, runs: parsed.verdict === "not_ok" && sameKinds ? previous.runs + 1 : 1, ts: new Date().toISOString(), streak: nextStreak(previous, parsed.verdict), ...(steering?.length ? { steering } : {}) };
 			writeVerdict(verdict);
 			const usage = response.usage;
 			const meta = `${response.status} · ${usage?.turns ?? "?"} turns · ${usage?.toolCalls ?? "?"} tool calls · ${((usage?.input ?? 0) + (usage?.output ?? 0)).toLocaleString("en-US")} tokens · ${Math.round((Date.now() - started) / 1000)} s`;
-			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: the critic approved this plan state"] : []), ...(verdict.steering ?? []).map((s) => "- steering: " + s.repo + ": " + (s.unavailable ? "steering_check unavailable" + "" : `${s.errors} errors, ${s.warnings} warnings`)), ...parsed.notes.map((n) => `- critic: ${n}`), ...(parsed.verdict === "not_ok" ? ["", "Before calling again: fix each finding's class across the plan, not the instance (grep for the pattern); re-audit for forward references and numbers without a source — steering_check flags ticked promises since pi-cartograph 0.2.5; then call critic with followUp: true (a delta review, at most 5 calls). Two more not_ok verdicts in a row and the tool refuses: goal_wait with the findings for the operator."] : []), "", meta].join(NL), verdict });
+			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: the critic approved this plan state"] : []), ...(verdict.steering ?? []).map((s) => "- steering: " + s.repo + ": " + (s.unavailable ? "steering_check unavailable" + "" : `${s.errors} errors, ${s.warnings} warnings`)), ...parsed.notes.map((n) => `- critic: ${n}`), ...(parsed.verdict === "not_ok" ? ["", "Before calling again: fix each finding's class across the plan, not the instance (grep for the pattern); re-audit for forward references and numbers without a source — steering_check flags ticked promises since pi-cartograph 0.2.5; then call critic with followUp: true (a delta review, at most 5 calls). In goal mode the critic keeps running as long as it takes; outside a goal, three not_ok verdicts in a row stop it until forced."] : []), "", meta].join(NL), verdict });
 		});
 		pi.events.emit(events.REQUEST, request);
 	});
@@ -601,6 +625,9 @@ export default function (pi: ExtensionAPI): void {
 	// ---- Resurrect: a turn that died from a provider error is resumed in time, not only reported ----------------------------
 	let resumeTimer: ReturnType<typeof setTimeout> | null = null;
 	let lastRunError: { message: string; at: number } | null = null;
+	/** The reset time of the last usage-limit error, for pi-goal's recovery deadline; null when none, unparsable or past. */
+	let limitHint: { at: number; capturedAt: number } | null = null;
+	let lastSettledCtx: ExtensionContext | null = null;
 
 	const persistResume = (pending: PendingResume | null): void => {
 		state = { ...state, pendingResume: pending };
@@ -658,7 +685,7 @@ export default function (pi: ExtensionAPI): void {
 		"enotfound", "getaddrinfo", "eai_again", "eai_noname", "dns", "connection error",
 		"econnaborted", "ehostunreach", "enetunreach", "ehostdown", "enetdown", "epipe",
 	];
-	const classify = (message: string): { kind: "limit" | "transient" | "none"; firstAt: number } => {
+	const classify = (message: string): { kind: "limit" | "transient" | "none"; firstAt: number; resetAt: number | null } => {
 		const lower = message.toLowerCase();
 		if (lower.includes("429") || lower.includes("usage limit") || lower.includes("rate limit")) {
 			const marker = "reset at ";
@@ -666,10 +693,10 @@ export default function (pi: ExtensionAPI): void {
 			const parts = start >= 0 ? message.slice(start + marker.length, start + marker.length + 19).split(/[- :]/).map(Number) : [];
 			// The provider prints the reset time in its own zone (UTC+8); a wrong guess only costs an extra 20-minute wait.
 			const parsed = parts.length >= 6 && parts.every(Number.isFinite) ? Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3] - 8, parts[4], parts[5]) : NaN;
-			return { kind: "limit", firstAt: Number.isFinite(parsed) ? Math.max(parsed, Date.now()) + Math.min(60_000, RETRY_MS) : Date.now() + Math.round(LIMIT_STEP_MS / 2) };
+			return { kind: "limit", resetAt: Number.isFinite(parsed) ? parsed : null, firstAt: Number.isFinite(parsed) ? Math.max(parsed, Date.now()) + Math.min(60_000, RETRY_MS) : Date.now() + Math.round(LIMIT_STEP_MS / 2) };
 		}
-		if (FATAL_MARKERS.some((t) => lower.includes(t))) return { kind: "none", firstAt: 0 };
-		return TRANSIENT_MARKERS.some((t) => lower.includes(t)) ? { kind: "transient", firstAt: Date.now() + LADDER[0] } : { kind: "none", firstAt: 0 };
+		if (FATAL_MARKERS.some((t) => lower.includes(t))) return { kind: "none", firstAt: 0, resetAt: null };
+		return TRANSIENT_MARKERS.some((t) => lower.includes(t)) ? { kind: "transient", firstAt: Date.now() + LADDER[0], resetAt: null } : { kind: "none", firstAt: 0, resetAt: null };
 	};
 
 	const scheduleResume = (pending: PendingResume): void => {
@@ -695,18 +722,22 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_settled", (event: { aborted?: boolean }, ctx: ExtensionContext) => {
+		lastSettledCtx = ctx;
 		if (event.aborted || !lastRunError) {
 			// A clean settle, or a user abort, ends any resurrection cycle the user has taken over.
 			if (!lastRunError && state.pendingResume) {
 				clearResumeTimer();
 				persistResume(null);
 			}
+			if (!lastRunError && limitHint && limitHint.at <= Date.now()) limitHint = null;
 			lastRunError = null;
 			return;
 		}
 		const error = lastRunError;
 		lastRunError = null;
-		const { kind, firstAt } = classify(error.message);
+		const { kind, firstAt, resetAt } = classify(error.message);
+		// the reset time the provider printed: served to pi-goal over the public usage bus (it reads hints only from there)
+		limitHint = kind === "limit" && resetAt !== null && resetAt > Date.now() ? { at: resetAt, capturedAt: Date.now() } : null;
 		if (kind === "none") {
 			feed({ source: "provider", title: `Ход оборвался ошибкой без авто-продолжения: ${error.message.slice(0, 120)}`, errors: false, body: error.message.slice(0, 1500) });
 			return;
@@ -735,6 +766,44 @@ export default function (pi: ExtensionAPI): void {
 		scheduleResume({ at, kind, reason: error.message, attempts, signature });
 	});
 
+	// ---- Usage hint service (public usage:query:v1 / usage:capabilities:v1) -----------------------------------------------------------------
+	// pi-goal reads a reset hint only from this bus, never from the error text; without a service it polls every 15 minutes
+	// (seen: ten continuation attempts in the 2.5 hours before a reset). resilience knows the time the provider printed,
+	// so it answers for zai with one bucket: the 5-hour request window, keyed to the current model.
+	const USAGE_PROVIDER = "zai";
+	const usageCtx = (): ExtensionContext | null => currentCtx ?? lastSettledCtx;
+	const usageScopeOk = (req: { session?: unknown; sessionId?: unknown }): boolean => {
+		const ctx = usageCtx();
+		if (!ctx?.sessionManager || typeof ctx.sessionManager.getSessionId !== "function") return false;
+		return req.session === ctx.sessionManager && req.sessionId === ctx.sessionManager.getSessionId();
+	};
+	const usageModel = (): { id?: string; name?: string; provider?: string } | undefined => (usageCtx() as unknown as { model?: { id?: string; name?: string; provider?: string } } | null)?.model;
+	pi.events.on("usage:capabilities:v1", (payload: unknown) => {
+		const req = payload as { session?: unknown; sessionId?: string; providerId?: string; respond(result: unknown): boolean };
+		if (!req || typeof req.respond !== "function" || !usageScopeOk(req)) return;
+		const providerId = req.providerId ?? usageModel()?.provider;
+		const supported = providerId === USAGE_PROVIDER;
+		req.respond({ status: "ready", providerId, supported, measurements: supported ? ["reset-time"] : [], supportsRefresh: supported });
+	});
+	pi.events.on("usage:query:v1", (payload: unknown) => {
+		const req = payload as { session?: unknown; sessionId?: string; providerId?: string; respond(result: unknown): boolean };
+		if (!req || typeof req.respond !== "function" || !usageScopeOk(req)) return;
+		const model = usageModel();
+		const providerId = req.providerId ?? model?.provider;
+		if (providerId !== USAGE_PROVIDER) {
+			req.respond({ status: "unavailable", providerId, reason: "unsupported", message: "resilience carries reset hints for zai only" });
+			return;
+		}
+		const modelKeys = [...new Set([model?.id, model?.name].filter((x): x is string => typeof x === "string" && !!x))];
+		const hint = limitHint && limitHint.at > Date.now() ? limitHint : null;
+		if (!hint || !modelKeys.length) {
+			req.respond({ status: "unavailable", providerId, reason: hint ? "no-model" : "cache-miss", message: hint ? "no model selected" : "no usage-limit error with a reset time seen in this session, or its time has passed" });
+			return;
+		}
+		req.respond({ status: "ready", providerId: USAGE_PROVIDER, source: "refresh", expiresAt: hint.at, report: { providerId: USAGE_PROVIDER, providerName: "Z.ai", capturedAt: hint.capturedAt, source: "resilience: the reset time printed by the last usage-limit error", semantics: { kind: "api-key", label: "coding plan, 5-hour request window" }, buckets: [{ id: "5h-requests", label: "requests in the 5-hour window", modelKeys, remaining: 0, unit: "count", period: "5h", windowMinutes: 300, resetsAt: hint.at }], metrics: [], notes: ["remaining 0 until the reset: the window was exhausted when the hint was captured"] } });
+		logLine(`usage hint served: reset at ${new Date(hint.at).toISOString()} for ${modelKeys.join(", ")}`);
+	});
+
 	// ---- Critic: the tool, the switch and the gate on goal_complete ----------------------------------------------------------------
 	pi.registerTool({
 		name: "critic",
@@ -746,7 +815,8 @@ export default function (pi: ExtensionAPI): void {
 		async execute(_id, raw, signal, _onUpdate, ctx) {
 			if (state.criticEnabled === false) return { content: [{ type: "text", text: "critic is switched off; /resilience critic on enables it" }], details: {}, terminate: false };
 			const p = (raw ?? {}) as { report?: string; testResults?: string; followUp?: boolean; force?: boolean };
-			const refusal = criticRefusal(readVerdict(), !!p.force);
+			const inGoal = !!goalContext(ctx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>).objective;
+			const refusal = criticRefusal(readVerdict(), !!p.force || inGoal);
 			if (refusal) return { content: [{ type: "text", text: refusal }], details: {}, isError: true };
 			// steering_check of the plan's repository and of the session's, recorded with the verdict: the completion gate reads it
 			const cur = currentStamp(ctx);

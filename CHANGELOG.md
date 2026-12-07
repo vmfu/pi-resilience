@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.9 - 2026-12-07
+
+- Usage hint service on the public bus (`usage:query:v1`, `usage:capabilities:v1`): pi-goal reads a reset hint only from there and otherwise polls every 15 minutes — seen live as ten continuation attempts before a reset; resilience answers for zai with the reset time the error printed (UTC+8), one bucket keyed to the current model. The scope (session object and id), unknown providers and foreign sessions are handled per the protocol.
+- Critic budgets in the delegation: full review soft 10 / hard 20 with every tool blocked at the hard count (the prompt tells the critic it has 10 and must answer when tools are refused); follow-up soft 3 / hard 6 on `zai/glm-5.3-flash` (`criticRequest`, `CRITIC_FOLLOWUP_MODEL`). The follow-up task carries the previous run's held and not-checked lines as its memory (`critic-last.txt`).
+- The three-in-a-row refusal applies only outside a goal: in goal mode autonomy wins and the critic keeps running.
+- `classify` returns the raw `resetAt`; 97 assertions.
+
 ## 0.2.8 - 2026-12-07
 
 - `critic` with `followUp: true`: a delta review after a not_ok — the previous findings against the current state, one sonic test, at most 5 tool calls (`followUpTask`); a not_ok answer ends with the rule for the agent (fix the class, not the instance; re-audit; follow up).
