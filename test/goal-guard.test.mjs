@@ -200,6 +200,11 @@ const parsed = parseCritic("FINDING|overclaim|said 15/15, the table shows 14|fix
 assert(parsed.verdict === "not_ok" && parsed.findings.length === 1, "protocol: findings force not_ok even with VERDICT ok");
 assert(parseCritic("all good" + NLx + "VERDICT|ok").verdict === "ok", "protocol: plain ok");
 assert(parseCritic("could not check H2 live" + NLx + "VERDICT|ok").notes[0] === "could not check H2 live", "protocol: the critic notes pass through");
+assert(parseCritic("SONIC|the metric|wc -l test/x.js|43 lines" + NLx + "VERDICT|ok").notes[0].startsWith("SONIC|"), "protocol: the sonic test line passes through as a note");
+const { criticTask, CRITIC_TEST_RULES } = mod;
+const taskWith = criticTask({ planPath: "F:/x/plan.md", objective: "/goal do X", repo: "F:/x", log: "abc one", report: "done", testResults: "steering.test: 43 ok; split.test: 18 ok" });
+assert(/latest test results \(attached by the critic tool; analyse, do not re-run\):\nsteering[.]test: 43 ok/.test(taskWith) && /SONIC\|<claim>\|<how>\|<what it showed>/.test(taskWith) && /do not re-run the suites 1:1/.test(taskWith), "critic task: the attached test results and the rules — analyse, do not re-run, one sonic test");
+assert(!/latest test results/.test(criticTask({ planPath: null, objective: "o", repo: "r", log: "l", report: "", testResults: "" })) && /definition of done/.test(criticTask({ planPath: null, objective: "o", repo: "r", log: "l", report: "", testResults: "" })), "critic task: no test results, no block; no plan file, the objective is the definition of done");
 branch = [{ type: "message", message: { role: "user", content: "please continue" } }, { type: "message", message: { role: "user", content: "/goal Execute the plan F:/x/plan.md to 3/3" } }];
 const gc = goalContext(branch);
 assert(gc.planPath === "F:/x/plan.md" && gc.objective.startsWith("/goal"), "goal context: the objective and its plan from the last /goal message");

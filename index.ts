@@ -353,19 +353,26 @@ const currentStamp = (ctx: ExtensionContext): { stamp: string; objective: string
 	const repo = planPath ? runGit(dirname(planPath), ["rev-parse", "--show-toplevel"]) ?? dirname(planPath) : ctx.cwd;
 	return { stamp: criticStamp(objective, planText, runGit(repo, ["rev-parse", "HEAD"])), objective, planPath, planText, repo };
 };
-async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string, onStatus: (text: string | undefined) => void, steering: CriticVerdict["steering"] = undefined): Promise<{ text: string; verdict: CriticVerdict | null }> {
+/** What the critic does about tests: analyse the attached results, then one quick independent check of its own. */
+export const CRITIC_TEST_RULES = "Test results: the agent's latest outputs are attached above when given — analyse them (do they cover the claims, do the counts match the table, does anything contradict the report); do not re-run the suites 1:1. Then run one quick independent check of your own design of a central claim, under a minute, from a different angle than the agent took, and report it as `SONIC|<claim>|<how>|<what it showed>`.";
+export function criticTask(input: { planPath: string | null; objective: string; repo: string; log: string; report: string; testResults: string }): string {
+	return [
+		`Plan: ${input.planPath ?? "(no plan file: the objective itself is the definition of done)"}`,
+		`Objective: ${input.objective}`,
+		`Repository: ${input.repo}`,
+		"Recent commits:" + NL + input.log,
+		input.report ? "The agent's final report:" + NL + input.report : "",
+		input.testResults ? "The agent's latest test results (attached by the critic tool; analyse, do not re-run):" + NL + input.testResults : "",
+		"Review the plan and its requirement-to-evidence table against the real state, under your tool budget, and answer with the protocol.",
+		CRITIC_TEST_RULES,
+	].filter(Boolean).join(NL + NL);
+}
+async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string, onStatus: (text: string | undefined) => void, steering: CriticVerdict["steering"] = undefined, testResults = ""): Promise<{ text: string; verdict: CriticVerdict | null }> {
 	const events = await loadDelegationEvents();
 	const cur = currentStamp(ctx);
 	if (!cur.objective) return { text: "critic: no active /goal on this branch — nothing to review (pass the plan path in a goal, or review by hand)", verdict: null };
 	const log = runGit(cur.repo, ["log", "--oneline", "-n", "60"]) ?? "(git log unavailable)";
-	const task = [
-		`Plan: ${cur.planPath ?? "(no plan file: the objective itself is the definition of done)"}`,
-		`Objective: ${cur.objective}`,
-		`Repository: ${cur.repo}`,
-		"Recent commits:" + NL + log,
-		report ? `The agent's final report:` + NL + report : "",
-		"Review the plan and its requirement-to-evidence table against the real state, under your tool budget, and answer with the protocol.",
-	].filter(Boolean).join(NL + NL);
+	const task = criticTask({ planPath: cur.planPath, objective: cur.objective, repo: cur.repo, log, report, testResults });
 	const requestId = randomUUID();
 	const request = {
 		requestId,
@@ -709,15 +716,15 @@ export default function (pi: ExtensionAPI): void {
 		description: "One bounded review of the plan and its evidence table by the `critic` subagent (glm-5.4 in a fresh context, at most 20 tool calls): every row against the real state, findings as `kind: text`, then VERDICT ok or not_ok. goal_complete stays blocked until this tool records ok for the current plan state; call it once more after fixing. Switch: /resilience critic on|off.",
 		promptSnippet: "Bounded plan review before goal_complete",
 		promptGuidelines: ["Call critic before goal_complete: the gate stays shut without a fresh ok verdict; fix what it finds, call it once more, and if the same finding repeats call goal_wait with the question for the operator."],
-		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })) }),
+		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })), testResults: Type.Optional(Type.String({ description: "The latest test outputs (summaries with counts); the critic analyses them instead of re-running the suites" })) }),
 		async execute(_id, raw, signal, _onUpdate, ctx) {
 			if (state.criticEnabled === false) return { content: [{ type: "text", text: "critic is switched off; /resilience critic on enables it" }], details: {}, terminate: false };
-			const p = (raw ?? {}) as { report?: string };
+			const p = (raw ?? {}) as { report?: string; testResults?: string };
 			// steering_check of the plan's repository and of the session's, recorded with the verdict: the completion gate reads it
 			const cur = currentStamp(ctx);
 			const steering: NonNullable<CriticVerdict["steering"]> = [];
 			for (const repo of [...new Set([cur.repo, ctx.cwd])]) steering.push((await requestSteeringCheck(pi, repo)) ?? { repo, errors: -1, warnings: -1, unavailable: true });
-			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined), steering);
+			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined), steering, p.testResults ?? "");
 			logLine(`critic: ${r.verdict ? `${r.verdict.verdict} run ${r.verdict.runs}` : "no verdict"}`);
 			// heard in the critic's voice, and the findings filed as a lessons draft for the agent to edit
 			if (r.text) pi.events.emit("pi-voice/announce", { kind: "verdict", text: verdictSpeech(r.text) });

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.7 - 2026-12-07
+
+- Critic budget: the `critic` tool takes `testResults` (the agent's latest test outputs) and attaches them to the task; the critic analyses them instead of re-running the suites 1:1, and designs one quick independent check of a central claim of its own (a "sonic test", under a minute, from a different angle) reported as `SONIC|claim|how|what it showed`; the critic agent allows one shell command up to three minutes. `criticTask` and `CRITIC_TEST_RULES` exported; 84 assertions.
+
 ## 0.2.6 - 2026-12-07
 
 - Gates are heard: every block (commit gate, completion gate) and every critic verdict is announced over the event bus (`pi-voice/announce`) with a spoken summary — the violations named, the verdict and up to three findings, the steering record; the voice extension speaks them even when the narration of answers is off, verdicts in the critic's voice.
