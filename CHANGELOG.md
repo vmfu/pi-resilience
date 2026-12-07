@@ -4,7 +4,8 @@
 
 - Gates are heard: every block (commit gate, completion gate) and every critic verdict is announced over the event bus (`pi-voice/announce`) with a spoken summary — the violations named, the verdict and up to three findings, the steering record; the voice extension speaks them even when the narration of answers is off, verdicts in the critic's voice.
 - Findings are filed: the critic's FINDING lines are appended as a dated draft under `## Drafts from the critic` in the plan repository's `docs/lessons.md`; the agent edits them into lessons.
-- `test/goal-guard.test.mjs`: 79 assertions (announcements on the bus, the speech of gates and verdicts, the draft file).
+- Commit gate reads every `git … commit` of a command with its own directory: one bash call that commits in two repositories is checked in the one with a steering root (before, the last `cd` before the first `git` decided, and the gate stayed silent). Found on the agent's own commit: two repositories in one command, no log line for the gated one.
+- `test/goal-guard.test.mjs`: 81 assertions (announcements on the bus, the speech of gates and verdicts, the draft file, several commits in one command).
 
 ## 0.2.4 - 2026-12-07
 

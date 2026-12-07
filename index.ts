@@ -268,14 +268,26 @@ const msysToWindows = (p: string): string => {
 	const m = /^\/([a-zA-Z])\/(.*)$/.exec(p);
 	return m ? `${m[1].toUpperCase()}:/${m[2]}` : p;
 };
-/** The directory a commit command works in: `git -C`, else the last `cd` before `git commit`, else the session's. */
+/** The directory of one `git … commit` match: `git -C`, else the last `cd` before it, else the session's. */
 export function commitDirectory(command: string, cwd: string): string {
-	const gitC = GIT_DIR_RE.exec(command);
-	if (gitC) return resolve(cwd, msysToWindows(gitC[1] ?? gitC[2] ?? gitC[3] ?? "."));
-	const gitAt = command.search(/\bgit\b/);
-	let last: string | null = null;
-	for (const m of command.slice(0, gitAt >= 0 ? gitAt : command.length).matchAll(CD_RE)) last = m[1] ?? m[2] ?? m[3] ?? null;
-	return last ? resolve(cwd, msysToWindows(last)) : cwd;
+	return commitDirectories(command, cwd)[0] ?? cwd;
+}
+const COMMIT_RE_G = /\bgit\b[^\n;&|]*\bcommit\b/g;
+/** Every `git … commit` of a command with its own directory: one bash call may commit in several repositories. */
+export function commitDirectories(command: string, cwd: string): string[] {
+	const dirs: string[] = [];
+	for (const m of command.matchAll(COMMIT_RE_G)) {
+		const gitC = GIT_DIR_RE.exec(m[0]);
+		let dir: string;
+		if (gitC) dir = resolve(cwd, msysToWindows(gitC[1] ?? gitC[2] ?? gitC[3] ?? "."));
+		else {
+			let last: string | null = null;
+			for (const c of command.slice(0, m.index ?? 0).matchAll(CD_RE)) last = c[1] ?? c[2] ?? c[3] ?? null;
+			dir = last ? resolve(cwd, msysToWindows(last)) : cwd;
+		}
+		if (!dirs.includes(dir)) dirs.push(dir);
+	}
+	return dirs;
 }
 type SteeringCheck = Awaited<ReturnType<typeof requestSteeringCheck>>;
 /** Pure decision of the commit gate: silent without a steering root, never blocks on its own failure, lists the violations and the two explicit ways out. */
@@ -733,15 +745,20 @@ export default function (pi: ExtensionAPI): void {
 			return steering.block ? { block: true, reason: steering.reason } : undefined;
 		}
 		if (event.toolName === "bash") {
-			// the commit gate: `git commit` in a directory with a steering root runs steering_check first (deterministic, no model calls)
+			// the commit gate: every `git commit` of the command in its own directory; a directory with a steering root runs steering_check first
 			const command = event.input?.command;
 			if (typeof command !== "string" || !COMMIT_RE.test(command)) return undefined;
-			const dir = commitDirectory(command, ctx.cwd);
-			if (!hasSteeringRoot(dir)) return undefined;
-			const decision = commitGateDecision(command, true, await requestSteeringCheck(pi, dir), state.steeringGate !== false);
-			if (decision.log) logLine(decision.log);
-			if (decision.block) pi.events.emit("pi-voice/announce", { kind: "block", text: gateSpeech("commit", decision.reason) });
-			return decision.block ? { block: true, reason: decision.reason } : undefined;
+			const dirs = commitDirectories(command, ctx.cwd).filter(hasSteeringRoot);
+			if (!dirs.length) return undefined;
+			for (const dir of dirs) {
+				const decision = commitGateDecision(command, true, await requestSteeringCheck(pi, dir), state.steeringGate !== false);
+				if (decision.log) logLine(decision.log);
+				if (decision.block) {
+					pi.events.emit("pi-voice/announce", { kind: "block", text: gateSpeech("commit", decision.reason) });
+					return { block: true, reason: decision.reason };
+				}
+			}
+			return undefined;
 		}
 		return undefined;
 	});

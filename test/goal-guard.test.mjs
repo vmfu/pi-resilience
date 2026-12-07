@@ -260,6 +260,12 @@ assert(commitDirectory(`git -C '${msysRoot}' commit -m x`, "F:/Projects/test") =
 assert(commitDirectory("git commit -m x", "F:/Projects/test") === "F:/Projects/test".replace(/\\/g, "\\\\"), "commit directory: no cd and no -C means the session's directory");
 const viaCd = await toolCallHandlers[0]({ toolName: "bash", input: { command: `cd '${msysRoot}' && git add -A && git commit -m x` } }, commitCtx(plain));
 assert(viaCd?.block === true, "commit gate wiring: `cd <repo> && git commit` from another directory is caught");
+// one bash call may commit in several repositories: each `git … commit` is placed in its own directory, the one with a steering root is checked
+const { commitDirectories } = mod;
+const multiCommand = `cd /f/Projects/other && git add -A && git commit -q -m a; cd '${msysRoot}' && git add -A && git commit -q -m b`;
+const multi = commitDirectories(multiCommand, "F:/Projects/test");
+assert(multi.length === 2 && multi[1] === resolve(rootRepo) && /other$/.test(multi[0]), `commit directories: one command, two commits, two directories (${multi.join(" | ")})`);
+assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: multiCommand } }, commitCtx(plain)))?.block === true, "commit gate wiring: a command that commits in two repositories is checked in the one with a steering root");
 // what the critic's voice says and what is filed from its findings
 const { gateSpeech, verdictSpeech, criticDraftLines, appendCriticDraft } = mod;
 const spoken = verdictSpeech("# Critic: not_ok" + NLx + NLx + "- stale_evidence: the plan says 0.2.0, the package is 0.2.1" + NLx + "- steering: F:/x: 0 errors, 9 warnings" + NLx + "- critic: NOT_CHECKED tests" + NLx + "" + NLx + "completed · 8 turns");
