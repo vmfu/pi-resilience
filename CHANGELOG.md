@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.6 - 2026-12-07
+
+- Gates are heard: every block (commit gate, completion gate) and every critic verdict is announced over the event bus (`pi-voice/announce`) with a spoken summary — the violations named, the verdict and up to three findings, the steering record; the voice extension speaks them even when the narration of answers is off, verdicts in the critic's voice.
+- Findings are filed: the critic's FINDING lines are appended as a dated draft under `## Drafts from the critic` in the plan repository's `docs/lessons.md`; the agent edits them into lessons.
+- `test/goal-guard.test.mjs`: 79 assertions (announcements on the bus, the speech of gates and verdicts, the draft file).
+
 ## 0.2.4 - 2026-12-07
 
 - Commit gate reads the directory the way agents type it: the last `cd <dir>` before `git commit`, `git -C` with single or double quotes, and MSYS paths (`/f/Projects/x`) converted for node; before, `cd '<repo>' && git commit` slipped past the gate silently. `commitDirectory` exported; 71 assertions.

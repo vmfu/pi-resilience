@@ -66,6 +66,7 @@ assert(lastGoalState([]) === null, "empty branch reads as none");
 const handlers = {};
 const commands = {};
 const calls = [];
+const announced = [];
 const bus = {
 	listeners: new Map(),
 	on(name, fn) {
@@ -73,6 +74,7 @@ const bus = {
 		return () => this.listeners.set(name, (this.listeners.get(name) ?? []).filter((f) => f !== fn));
 	},
 	emit(name, payload) {
+		if (name === "pi-voice/announce") announced.push(payload);
 		for (const fn of this.listeners.get(name) ?? []) fn(payload);
 	},
 };
@@ -219,6 +221,7 @@ assert(noSteering?.block === true && /no steering check is recorded/.test(noStee
 writeFileSync(join(testAgentDir, "critic-verdict.json"), JSON.stringify({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: new Date().toISOString(), steering: [{ repo: "F:/x", errors: 2, warnings: 0 }] }));
 const dirtySteering = await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx);
 assert(dirtySteering?.block === true && /steering_check is not clean: F:\/x: 2 errors/.test(dirtySteering.reason), "gate wiring: a recorded steering error blocks goal_complete after the critic said ok");
+assert(announced.some((a) => a.kind === "block" && /Запор на завершение/.test(a.text) && /2 errors/.test(a.text)), "announcement: the completion gate is heard over the voice bus");
 assert(verdictSteeringGate({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: "", steering: [{ repo: "a", errors: -1, warnings: -1, unavailable: true }] }, true).block && /unavailable/.test(verdictSteeringGate({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: "", steering: [{ repo: "a", errors: -1, warnings: -1, unavailable: true }] }, true).reason), "gate wiring: a verdict recorded while steering_check was unavailable says so");
 writeFileSync(join(testAgentDir, "critic-verdict.json"), JSON.stringify({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: new Date().toISOString(), steering: [{ repo: "F:/x", errors: 0, warnings: 1 }] }));
 assert((await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx)) === undefined, "gate wiring: a fresh ok with a clean steering record lets goal_complete through");
@@ -242,6 +245,7 @@ const plain = mkdtempSync(join(tmpdir(), "plain-repo-"));
 const commitCtx = (cwd) => ({ sessionManager: { getBranch: () => branch }, cwd, ui: { notify() {} } });
 const blockedCommit = await toolCallHandlers[0]({ toolName: "bash", input: { command: "git add -A && git commit -m x" } }, commitCtx(rootRepo));
 assert(blockedCommit?.block === true && /misplaced: TODO\.md/.test(blockedCommit.reason), `commit gate wiring: a commit in a repository with a steering root and an error is blocked (${blockedCommit.reason.split(NLx)[0]})`);
+assert(announced.some((a) => a.kind === "block" && /Запор на коммит/.test(a.text) && /misplaced: TODO\.md/.test(a.text)), "announcement: the commit gate is heard over the voice bus with the violation named");
 assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: 'git commit -m "x [steering-allow: pilot cleanup]"' } }, commitCtx(rootRepo))) === undefined, "commit gate wiring: the tag lets the commit through");
 assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: "git commit -m x" } }, commitCtx(plain))) === undefined, "commit gate wiring: no steering root, no gate");
 assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: `git -C "${rootRepo}" commit -m x` } }, commitCtx(plain)))?.block === true, "commit gate wiring: git -C is honoured");
@@ -256,6 +260,23 @@ assert(commitDirectory(`git -C '${msysRoot}' commit -m x`, "F:/Projects/test") =
 assert(commitDirectory("git commit -m x", "F:/Projects/test") === "F:/Projects/test".replace(/\\/g, "\\\\"), "commit directory: no cd and no -C means the session's directory");
 const viaCd = await toolCallHandlers[0]({ toolName: "bash", input: { command: `cd '${msysRoot}' && git add -A && git commit -m x` } }, commitCtx(plain));
 assert(viaCd?.block === true, "commit gate wiring: `cd <repo> && git commit` from another directory is caught");
+// what the critic's voice says and what is filed from its findings
+const { gateSpeech, verdictSpeech, criticDraftLines, appendCriticDraft } = mod;
+const spoken = verdictSpeech("# Critic: not_ok" + NLx + NLx + "- stale_evidence: the plan says 0.2.0, the package is 0.2.1" + NLx + "- steering: F:/x: 0 errors, 9 warnings" + NLx + "- critic: NOT_CHECKED tests" + NLx + "" + NLx + "completed · 8 turns");
+assert(/^Критик: вердикт — not_ok[.] Замечания: stale_evidence: the plan says 0[.]2[.]0/.test(spoken) && /Раскладка: F:\/x: 0 errors/.test(spoken) && !/NOT_CHECKED/.test(spoken), `verdict speech: the verdict, the findings, the steering record — not the critic's own notes (${spoken.slice(0, 90)})`);
+const okSpoken = verdictSpeech("# Critic: ok" + NLx + NLx + "- ok: the critic approved this plan state");
+assert(/вердикт — ok[.] Замечаний нет[.]/.test(okSpoken), "verdict speech: ok without findings says so");
+assert(/Запор на коммит сработал[.]/.test(gateSpeech("commit", "resilience: this commit is blocked — steering_check reports 1 error:" + NLx + "- misplaced: TODO.md — at the root" + NLx + "Two ways out, both explicit: ...")) && !/Two ways out/.test(gateSpeech("commit", "resilience: x" + NLx + "Two ways out, both explicit: ...")), "gate speech: the lead and the violations, without the agent-facing instructions");
+const draftRepo = mkdtempSync(join(tmpdir(), "critic-draft-"));
+const lines = criticDraftLines([{ kind: "stale_evidence", text: "the plan says 0.2.0" }], "plan-2026-12-07.md", "2026-12-07");
+const draftFile = appendCriticDraft(draftRepo, lines);
+let draftText = readFileSync(draftFile, "utf-8");
+assert(/## Drafts from the critic[\s\S]*- 2026-12-07 plan-2026-12-07[.]md: stale_evidence — the plan says 0[.]2[.]0/.test(draftText) && draftText.startsWith("# Уроки"), "critic draft: a lessons file with the draft heading and the dated finding");
+appendCriticDraft(draftRepo, criticDraftLines([{ kind: "overclaim", text: "another" }], "plan-2026-12-07.md", "2026-12-07"));
+draftText = readFileSync(draftFile, "utf-8");
+assert(draftText.split("## Drafts from the critic").length === 2 && /overclaim — another/.test(draftText), "critic draft: a second verdict appends under the same heading");
+assert(appendCriticDraft(draftRepo, []) === null, "critic draft: no findings, nothing written");
+rmSync(draftRepo, { recursive: true, force: true });
 rmSync(rootRepo, { recursive: true, force: true });
 rmSync(plain, { recursive: true, force: true });
 console.log(`elapsed ${Math.round((Date.now() - started) / 1000)} s`);

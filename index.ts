@@ -10,11 +10,11 @@
  *          before pi started. Feeding is deduplicated and rate limited: at most one triggered turn per FLOOD_MS,
  *          the rest is delivered at the end of the current turn.
  */
-import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -408,6 +408,43 @@ const logLine = (text: string): void => {
 	}
 };
 
+/** What the voice says about a blocked gate: the first lines of the reason, without the agent-facing instructions. */
+export function gateSpeech(kind: "commit" | "goal_complete", reason: string): string {
+	const head = reason.split(NL).filter((l) => l.trim() && !/^Two ways out/.test(l)).slice(0, 3).map((l) => l.replace(/^-\s+/, "").replace(/^resilience: /, "").replace(/\.(?: Fix them| Call the `critic`).*$/, "."));
+	return [kind === "commit" ? "Запор на коммит сработал." : "Запор на завершение цели сработал.", ...head].join(" ").slice(0, 400);
+}
+/** What the voice says about a verdict: the verdict line and up to three findings. */
+export function verdictSpeech(text: string): string {
+	const verdict = /# Critic: (ok|not_ok)/.exec(text)?.[1];
+	const findings = text.split(NL).filter((l) => /^- (?!ok:|steering:|critic: )[a-z_]+: /.test(l)).slice(0, 3).map((l) => l.slice(2, 180));
+	const steering = /- steering: (.+)$/m.exec(text)?.[1];
+	return ["Критик: вердикт — " + (verdict ?? "нет") + ".", findings.length ? "Замечания: " + findings.join("; ") : "Замечаний нет.", ...(steering ? ["Раскладка: " + steering] : [])].join(" ").slice(0, 600);
+}
+/** Lessons draft from a verdict's findings: dated lines under a dedicated heading; the agent edits them into lessons. */
+export function criticDraftLines(findings: CriticFinding[], plan: string, date: string): string[] {
+	return findings.map((f) => `- ${date} ${plan}: ${f.kind} — ${f.text}`);
+}
+export function appendCriticDraft(repo: string, lines: string[]): string | null {
+	if (!lines.length) return null;
+	const file = join(repo, "docs", "lessons.md");
+	let text = "";
+	try {
+		text = readFileSync(file, "utf-8");
+	} catch {
+		text = "# Уроки и истории сборки" + NL;
+	}
+	const heading = "## Drafts from the critic";
+	if (!text.includes(heading)) text = text.replace(/\s*$/, "") + NL + NL + heading + NL + NL + "Замечания критика как прозвучали; агент редактирует их в уроки выше." + NL;
+	text = text.replace(/\s*$/, "") + NL + lines.join(NL) + NL;
+	try {
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, text, "utf-8");
+		return file;
+	} catch {
+		return null;
+	}
+}
+
 export default function (pi: ExtensionAPI): void {
 	let currentCtx: ExtensionContext | null = null;
 	let state = readState();
@@ -670,6 +707,12 @@ export default function (pi: ExtensionAPI): void {
 			for (const repo of [...new Set([cur.repo, ctx.cwd])]) steering.push((await requestSteeringCheck(pi, repo)) ?? { repo, errors: -1, warnings: -1, unavailable: true });
 			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined), steering);
 			logLine(`critic: ${r.verdict ? `${r.verdict.verdict} run ${r.verdict.runs}` : "no verdict"}`);
+			// heard in the critic's voice, and the findings filed as a lessons draft for the agent to edit
+			if (r.text) pi.events.emit("pi-voice/announce", { kind: "verdict", text: verdictSpeech(r.text) });
+			if (r.verdict?.findings.length) {
+				const file = appendCriticDraft(cur.repo, criticDraftLines(r.verdict.findings, cur.planPath ? basename(cur.planPath) : "plan", new Date().toISOString().slice(0, 10)));
+				if (file) logLine(`critic draft: ${r.verdict.findings.length} finding(s) appended to ${file}`);
+			}
 			return { content: [{ type: "text", text: r.text }], details: r.verdict ?? {}, isError: !r.verdict || r.verdict.verdict !== "ok" };
 		},
 	});
@@ -679,10 +722,14 @@ export default function (pi: ExtensionAPI): void {
 			const gate = criticGate(readVerdict(), cur.stamp, state.criticEnabled !== false);
 			if (gate.block) {
 				logLine("critic gate: goal_complete blocked");
+				pi.events.emit("pi-voice/announce", { kind: "block", text: gateSpeech("goal_complete", gate.reason) });
 				return { block: true, reason: gate.reason };
 			}
 			const steering = verdictSteeringGate(readVerdict(), state.steeringGate !== false);
-			if (steering.block) logLine("steering gate: goal_complete blocked");
+			if (steering.block) {
+				logLine("steering gate: goal_complete blocked");
+				pi.events.emit("pi-voice/announce", { kind: "block", text: gateSpeech("goal_complete", steering.reason) });
+			}
 			return steering.block ? { block: true, reason: steering.reason } : undefined;
 		}
 		if (event.toolName === "bash") {
@@ -693,6 +740,7 @@ export default function (pi: ExtensionAPI): void {
 			if (!hasSteeringRoot(dir)) return undefined;
 			const decision = commitGateDecision(command, true, await requestSteeringCheck(pi, dir), state.steeringGate !== false);
 			if (decision.log) logLine(decision.log);
+			if (decision.block) pi.events.emit("pi-voice/announce", { kind: "block", text: gateSpeech("commit", decision.reason) });
 			return decision.block ? { block: true, reason: decision.reason } : undefined;
 		}
 		return undefined;
