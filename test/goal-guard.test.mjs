@@ -66,12 +66,27 @@ assert(lastGoalState([]) === null, "empty branch reads as none");
 const handlers = {};
 const commands = {};
 const calls = [];
+const bus = {
+	listeners: new Map(),
+	on(name, fn) {
+		this.listeners.set(name, [...(this.listeners.get(name) ?? []), fn]);
+		return () => this.listeners.set(name, (this.listeners.get(name) ?? []).filter((f) => f !== fn));
+	},
+	emit(name, payload) {
+		for (const fn of this.listeners.get(name) ?? []) fn(payload);
+	},
+};
+// a cartographer on the bus: a repository whose path says "steering-root" reports one error, any other is clean
+bus.on("pi-cartograph/steering-check", (request) => bus.emit("pi-cartograph/steering-check/result", /steering-root/.test(request.repo) ? { requestId: request.requestId, counts: { errors: 1, warnings: 0 }, violations: [{ severity: "error", kind: "misplaced", file: "TODO.md", message: "markdown at the repository root" }] } : { requestId: request.requestId, counts: { errors: 0, warnings: 0 }, violations: [] }));
 const pi = new Proxy({}, {
-	get: (_target, key) => (...args) => {
-		if (key === "on") (handlers[args[0]] ??= []).push(args[1]);
-		if (key === "registerCommand") commands[args[0]] = args[1];
-		if (key === "sendUserMessage" || key === "sendMessage") calls.push([key, args[0]]);
-		return undefined;
+	get: (_target, key) => {
+		if (key === "events") return bus;
+		return (...args) => {
+			if (key === "on") (handlers[args[0]] ??= []).push(args[1]);
+			if (key === "registerCommand") commands[args[0]] = args[1];
+			if (key === "sendUserMessage" || key === "sendMessage") calls.push([key, args[0]]);
+			return undefined;
+		};
 	},
 });
 mod.default(pi);
@@ -195,10 +210,44 @@ const gateCtx = { sessionManager: { getBranch: () => branch }, cwd: "F:/Projects
 const blocked = await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx);
 assert(blocked && blocked.block && /critic/.test(blocked.reason), `gate wiring: goal_complete blocked (${blocked ? blocked.reason.slice(0, 70) : "not blocked"})`);
 assert((await toolCallHandlers[0]({ toolName: "read", input: {} }, gateCtx)) === undefined, "gate wiring: other tools are not touched");
-writeFileSync(join(testAgentDir, "critic-verdict.json"), JSON.stringify({ stamp: criticStamp(goalContext(branch).objective, null, null), verdict: "ok", findings: [], runs: 1, ts: new Date().toISOString() }));
-assert((await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx)) === undefined, "gate wiring: a fresh ok lets goal_complete through");
+// the steering part of the completion gate: the critic's verdict must carry a clean steering_check
+const { commitGateDecision, verdictSteeringGate } = mod;
+const okStamp = criticStamp(goalContext(branch).objective, null, null);
+writeFileSync(join(testAgentDir, "critic-verdict.json"), JSON.stringify({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: new Date().toISOString() }));
+const noSteering = await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx);
+assert(noSteering?.block === true && /no steering check is recorded/.test(noSteering.reason), "gate wiring: an ok verdict without a steering record does not pass goal_complete");
+writeFileSync(join(testAgentDir, "critic-verdict.json"), JSON.stringify({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: new Date().toISOString(), steering: [{ repo: "F:/x", errors: 2, warnings: 0 }] }));
+const dirtySteering = await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx);
+assert(dirtySteering?.block === true && /steering_check is not clean: F:\/x: 2 errors/.test(dirtySteering.reason), "gate wiring: a recorded steering error blocks goal_complete after the critic said ok");
+assert(verdictSteeringGate({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: "", steering: [{ repo: "a", errors: -1, warnings: -1, unavailable: true }] }, true).block && /unavailable/.test(verdictSteeringGate({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: "", steering: [{ repo: "a", errors: -1, warnings: -1, unavailable: true }] }, true).reason), "gate wiring: a verdict recorded while steering_check was unavailable says so");
+writeFileSync(join(testAgentDir, "critic-verdict.json"), JSON.stringify({ stamp: okStamp, verdict: "ok", findings: [], runs: 1, ts: new Date().toISOString(), steering: [{ repo: "F:/x", errors: 0, warnings: 1 }] }));
+assert((await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx)) === undefined, "gate wiring: a fresh ok with a clean steering record lets goal_complete through");
+assert((await toolCallHandlers[0]({ toolName: "read", input: {} }, gateCtx)) === undefined, "gate wiring: other tools are not touched");
 branch = [...branch, { type: "message", message: { role: "user", content: "/goal a different objective" } }];
 assert((await toolCallHandlers[0]({ toolName: "goal_complete", input: {} }, gateCtx))?.block === true, "gate wiring: a changed objective makes the verdict stale");
+// the commit gate: `git commit` in a directory with a steering root asks steering_check over the bus
+const dirty = { repo: "F:/r", errors: 2, warnings: 1, violations: [{ kind: "misplaced", file: "TODO.md", message: "markdown at the repository root" }, { kind: "orphan", file: "docs/x.md", message: "no document links to this file" }] };
+assert(!commitGateDecision("git commit -m x", false, dirty, true).block, "commit gate: silent without a steering root");
+const decision = commitGateDecision("git add -A && git commit -m x", true, dirty, true);
+assert(decision.block && /2 errors in F:\/r/.test(decision.reason) && /misplaced: TODO\.md/.test(decision.reason) && /orphan: docs\/x\.md/.test(decision.reason) && /allow/.test(decision.reason) && /steering-allow/.test(decision.reason), `commit gate: blocks with the violations and both ways out (${decision.reason.split(NLx)[0]})`);
+assert(!commitGateDecision('git commit -m "x [steering-allow: pilot cleanup]"', true, dirty, true).block, "commit gate: the tag allows the commit");
+assert(!commitGateDecision("git commit -m x", true, null, true).block, "commit gate: never blocks when the check is unavailable");
+assert(!commitGateDecision("git commit -m x", true, { ...dirty, errors: 0, violations: [] }, true).block, "commit gate: clean passes");
+assert(!commitGateDecision("git commit -m x", true, dirty, false).block, "commit gate: the switch disables it");
+assert(!commitGateDecision("ls -la", true, dirty, true).block && !commitGateDecision(undefined, true, dirty, true).block && !commitGateDecision("echo git commit", false, dirty, true).block, "commit gate: other commands untouched");
+const rootRepo = mkdtempSync(join(tmpdir(), "steering-root-"));
+mkdirSync(join(rootRepo, ".pi", "steering"), { recursive: true });
+writeFileSync(join(rootRepo, ".pi", "steering", "product.md"), "---\npurpose: x\n---\n# P\n");
+const plain = mkdtempSync(join(tmpdir(), "plain-repo-"));
+const commitCtx = (cwd) => ({ sessionManager: { getBranch: () => branch }, cwd, ui: { notify() {} } });
+const blockedCommit = await toolCallHandlers[0]({ toolName: "bash", input: { command: "git add -A && git commit -m x" } }, commitCtx(rootRepo));
+assert(blockedCommit?.block === true && /misplaced: TODO\.md/.test(blockedCommit.reason), `commit gate wiring: a commit in a repository with a steering root and an error is blocked (${blockedCommit.reason.split(NLx)[0]})`);
+assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: 'git commit -m "x [steering-allow: pilot cleanup]"' } }, commitCtx(rootRepo))) === undefined, "commit gate wiring: the tag lets the commit through");
+assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: "git commit -m x" } }, commitCtx(plain))) === undefined, "commit gate wiring: no steering root, no gate");
+assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: `git -C "${rootRepo}" commit -m x` } }, commitCtx(plain)))?.block === true, "commit gate wiring: git -C is honoured");
+assert((await toolCallHandlers[0]({ toolName: "bash", input: { command: "ls" } }, commitCtx(rootRepo))) === undefined, "commit gate wiring: other bash commands untouched");
+rmSync(rootRepo, { recursive: true, force: true });
+rmSync(plain, { recursive: true, force: true });
 console.log(`elapsed ${Math.round((Date.now() - started) / 1000)} s`);
 console.log("resilience.log:", readFileSync(join(testAgentDir, "resilience.log"), "utf-8").trim().split("\n").map((l) => l.slice(24)).join(" | "));
 rmSync(outDir, { recursive: true, force: true });

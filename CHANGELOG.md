@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.4 - 2026-12-07
+
+- Commit gate: a `bash` call that runs `git commit` in a directory with a steering root (`.pi/steering/` with markdown) first asks `steering_check` over the event bus (`pi-cartograph/steering-check`); errors block the call with the violation list and the two explicit ways out — an `allow` rule in the structure block or `[steering-allow: reason]` in the commit message (logged). Silent without a steering root; never blocks on its own failure; `git -C <dir>` honoured. Switch: `/resilience steering on|off`.
+- Completion gate: `goal_complete` also needs the critic's verdict to carry a clean `steering_check` of the plan's repository and of the session's (recorded by the `critic` tool when it runs); a verdict recorded while the check was unavailable says so.
+- `critic` runs steering_check itself (deterministic, no model call) and reports `STEERING|clean` or `STEERING|violations|...`; the critic agent gets `steering_check` in its tools.
+- `test/goal-guard.test.mjs`: 66 assertions (pure gate decisions and wiring over a fake event bus).
+
 ## 0.2.3 - 2026-12-07
 
 - The critic: one bounded review before a goal closes. `goal_complete` is blocked (through the `tool_call` event) until the `critic` tool has recorded `ok` for the current plan state — the stamp is the objective, the plan text and the repository head, so any change makes a verdict stale. The `critic` tool delegates to the `critic` subagent (glm-5.4 in a fresh context — the plan is metered by requests, so the cap on tool calls is the cost control, not the model; at most 20 tool calls, three short commands) with the plan, the objective, the recent commits and the agent's report; the answer is `FINDING|kind|what|fix` lines and `VERDICT|ok|not_ok`. A repeated finding makes the gate ask for `goal_wait` instead of another fix. Switch: `/resilience critic on|off`.

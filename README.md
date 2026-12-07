@@ -11,6 +11,7 @@ Crash recovery and error feedback for [pi](https://pi.dev) coding-agent sessions
 - **Reload.** The `reload` tool lets the agent request a reload of extensions; it happens after the agent settles, and the voice extension finishes the answer first.
 - **Remind.** Dated reminders (`reminders.json`, `/resilience remind <date> <text>`) are shown once at session start when due.
 - **Review once.** Before a goal closes, the `critic` subagent reviews the plan and its evidence table under a hard tool budget; `goal_complete` stays blocked until it records `ok` for the current plan state, and a repeated finding asks the operator through `goal_wait`.
+- **Steering gates.** In a project with a steering root, `git commit` runs `steering_check` first and an error list blocks the commit (exceptions are declared, never silent); `goal_complete` also needs a clean steering check recorded by the critic. Zero model calls. Switch: `/resilience steering on|off`.
 
 ## Install
 

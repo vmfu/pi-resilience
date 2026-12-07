@@ -10,11 +10,11 @@
  *          before pi started. Feeding is deduplicated and rate limited: at most one triggered turn per FLOOD_MS,
  *          the rest is delivered at the end of the current turn.
  */
-import { appendFileSync, existsSync, readFileSync, statSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createHash, randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -60,6 +60,8 @@ interface State {
 	reloadEnabled?: boolean;
 	/** The critic gate on `goal_complete`; undefined means enabled. */
 	criticEnabled?: boolean;
+	/** The steering gates — `git commit` and `goal_complete`; undefined means enabled. */
+	steeringGate?: boolean;
 }
 
 interface LoadIssues {
@@ -171,6 +173,8 @@ export interface CriticVerdict {
 	/** How many critic runs produced the same finding kinds for this stamp: the second one is a question for the operator. */
 	runs: number;
 	ts: string;
+	/** steering_check results recorded when the critic ran: one per repository it looked at (the plan's and the session's). */
+	steering?: Array<{ repo: string; errors: number; warnings: number; unavailable?: boolean }>;
 }
 const verdictFile = (): string => join(agentDir(), "critic-verdict.json");
 const readVerdict = (): CriticVerdict | null => {
@@ -215,6 +219,69 @@ export function criticGate(verdict: CriticVerdict | null, stamp: string, enabled
 		reason: `resilience: goal_complete is blocked — ${state}. Call the \`critic\` tool (a bounded review of the plan and its evidence table), fix what it finds and call it once more${again ? ". The same finding repeated: stop fixing and call goal_wait with the question and the finding for the operator" : ""}.`,
 	};
 }
+/** steering_check over the event bus: `tool_call` handlers have no executeTool, so the cartographer answers a tagged request. Null when nobody answers. */
+const STEERING_REQUEST = "pi-cartograph/steering-check";
+const STEERING_RESPONSE = "pi-cartograph/steering-check/result";
+type EventBus = { on(name: string, handler: (payload: unknown) => void): () => void; emit(name: string, payload: unknown): void };
+const busOf = (pi: ExtensionAPI): EventBus | null => {
+	const bus = (pi as unknown as { events?: unknown }).events;
+	return bus && typeof bus === "object" ? (bus as EventBus) : null;
+};
+function requestSteeringCheck(pi: ExtensionAPI, repo: string, timeoutMs = 8000): Promise<{ repo: string; errors: number; warnings: number; violations: Array<{ kind: string; file: string; message: string }> } | null> {
+	return new Promise((resolve) => {
+		const bus = busOf(pi);
+		if (!bus) return resolve(null);
+		const requestId = randomUUID();
+		let done = false;
+		let stop = () => undefined as void;
+		const finish = (value: { repo: string; errors: number; warnings: number; violations: Array<{ kind: string; file: string; message: string }> } | null) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			stop();
+			resolve(value);
+		};
+		stop = bus.on(STEERING_RESPONSE, (payload) => {
+			const answer = payload as { requestId?: string; counts?: { errors?: number; warnings?: number }; violations?: Array<{ severity?: string; kind: string; file: string; message: string }> };
+			if (answer.requestId !== requestId) return;
+			finish(answer.counts ? { repo, errors: Number(answer.counts.errors ?? 0), warnings: Number(answer.counts.warnings ?? 0), violations: (answer.violations ?? []).filter((v) => v.severity === "error").slice(0, 12).map((v) => ({ kind: v.kind, file: v.file, message: v.message })) } : null);
+		});
+		const timer = setTimeout(() => finish(null), timeoutMs);
+		bus.emit(STEERING_REQUEST, { requestId, repo });
+	});
+}
+const hasSteeringRoot = (dir: string): boolean => {
+	try {
+		const dirMd = join(dir, ".pi", "steering");
+		return existsSync(dirMd) && readdirSync(dirMd).some((n) => /[.]md$/i.test(n));
+	} catch {
+		return false;
+	}
+};
+const COMMIT_RE = /\bgit\b[^\n;&|]*\bcommit\b/;
+const GIT_DIR_RE = /\bgit\s+-C\s+("[^"]+"|\S+)/;
+const ALLOW_TAG_RE = /\[steering-allow:[^\]]*\]/;
+type SteeringCheck = Awaited<ReturnType<typeof requestSteeringCheck>>;
+/** Pure decision of the commit gate: silent without a steering root, never blocks on its own failure, lists the violations and the two explicit ways out. */
+export function commitGateDecision(command: string | undefined, hasRoot: boolean, check: SteeringCheck, enabled: boolean): { block: boolean; reason: string; log?: string } {
+	if (!enabled || typeof command !== "string" || !COMMIT_RE.test(command)) return { block: false, reason: "" };
+	if (!hasRoot) return { block: false, reason: "" };
+	if (ALLOW_TAG_RE.test(command)) return { block: false, reason: "", log: "steering gate: commit allowed by tag" };
+	if (!check) return { block: false, reason: "", log: "steering gate: steering_check unavailable, commit not checked" };
+	if (check.errors === 0) return { block: false, reason: "", log: `steering gate: clean (${check.warnings} warnings)` };
+	const lines = check.violations.map((v) => `- ${v.kind}: ${v.file} — ${v.message}`);
+	return { block: true, log: `steering gate: commit blocked (${check.errors} errors in ${check.repo})`, reason: [`resilience: this commit is blocked — steering_check reports ${check.errors} error${check.errors === 1 ? "" : "s"} in ${check.repo}:`, ...lines, check.violations.length < check.errors ? `- … ${check.errors - check.violations.length} more` : "", "Two ways out, both explicit: fix the violations, or declare the exception — an `allow` rule in the structure block, or the tag `[steering-allow: reason]` in the commit message."].filter(Boolean).join(NL) };
+}
+/** The completion gate: the critic's verdict must carry a clean steering check of every repository it looked at. */
+export function verdictSteeringGate(verdict: CriticVerdict | null, enabled: boolean): { block: boolean; reason: string } {
+	if (!enabled) return { block: false, reason: "" };
+	const rows = verdict?.steering ?? [];
+	if (!rows.length) return { block: true, reason: "resilience: goal_complete is blocked — no steering check is recorded for this plan state. Call the `critic` tool: it runs steering_check on the plan's repository and on the session's, and records the result with its verdict." };
+	const bad = rows.filter((r) => r.unavailable || r.errors > 0);
+	if (!bad.length) return { block: false, reason: "" };
+	const parts = bad.map((r) => (r.unavailable ? `${r.repo}: steering_check unavailable (load pi-cartograph and call the critic again)` : `${r.repo}: ${r.errors} error${r.errors === 1 ? "" : "s"}`));
+	return { block: true, reason: "resilience: goal_complete is blocked — steering_check is not clean: " + parts.join("; ") + ". Fix them, or declare the exceptions (an 'allow' rule in the structure block), then call the critic once more." };
+}
 type DelegationEvents = { REQUEST: string; RESPONSE: string; UPDATE: string };
 let delegationEvents: DelegationEvents | null | undefined;
 async function loadDelegationEvents(): Promise<DelegationEvents> {
@@ -258,7 +325,7 @@ const currentStamp = (ctx: ExtensionContext): { stamp: string; objective: string
 	const repo = planPath ? runGit(dirname(planPath), ["rev-parse", "--show-toplevel"]) ?? dirname(planPath) : ctx.cwd;
 	return { stamp: criticStamp(objective, planText, runGit(repo, ["rev-parse", "HEAD"])), objective, planPath, planText, repo };
 };
-async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string, onStatus: (text: string | undefined) => void): Promise<{ text: string; verdict: CriticVerdict | null }> {
+async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string, onStatus: (text: string | undefined) => void, steering: CriticVerdict["steering"] = undefined): Promise<{ text: string; verdict: CriticVerdict | null }> {
 	const events = await loadDelegationEvents();
 	const cur = currentStamp(ctx);
 	if (!cur.objective) return { text: "critic: no active /goal on this branch — nothing to review (pass the plan path in a goal, or review by hand)", verdict: null };
@@ -305,11 +372,11 @@ async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string
 			const parsed = parseCritic(text);
 			const previous = readVerdict();
 			const sameKinds = previous && previous.stamp === cur.stamp && previous.verdict === "not_ok" && previous.findings.map((f) => f.kind).join(",") === parsed.findings.map((f) => f.kind).join(",");
-			const verdict: CriticVerdict = { stamp: cur.stamp, verdict: parsed.verdict, findings: parsed.findings, runs: parsed.verdict === "not_ok" && sameKinds ? previous.runs + 1 : 1, ts: new Date().toISOString() };
+			const verdict: CriticVerdict = { stamp: cur.stamp, verdict: parsed.verdict, findings: parsed.findings, runs: parsed.verdict === "not_ok" && sameKinds ? previous.runs + 1 : 1, ts: new Date().toISOString(), ...(steering?.length ? { steering } : {}) };
 			writeVerdict(verdict);
 			const usage = response.usage;
 			const meta = `${response.status} · ${usage?.turns ?? "?"} turns · ${usage?.toolCalls ?? "?"} tool calls · ${((usage?.input ?? 0) + (usage?.output ?? 0)).toLocaleString("en-US")} tokens · ${Math.round((Date.now() - started) / 1000)} s`;
-			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: the critic approved this plan state"] : []), ...parsed.notes.map((n) => `- critic: ${n}`), "", meta].join(NL), verdict });
+			resolve({ text: `# Critic: ${verdict.verdict}${verdict.runs > 1 ? ` (run ${verdict.runs}, same findings — a question for the operator)` : ""}` + NL + NL + [...parsed.findings.map((f) => `- ${f.kind}: ${f.text}`), ...(parsed.verdict === "ok" ? ["- ok: the critic approved this plan state"] : []), ...(verdict.steering ?? []).map((s) => "- steering: " + s.repo + ": " + (s.unavailable ? "steering_check unavailable" + "" : `${s.errors} errors, ${s.warnings} warnings`)), ...parsed.notes.map((n) => `- critic: ${n}`), "", meta].join(NL), verdict });
 		});
 		pi.events.emit(events.REQUEST, request);
 	});
@@ -581,17 +648,39 @@ export default function (pi: ExtensionAPI): void {
 		async execute(_id, raw, signal, _onUpdate, ctx) {
 			if (state.criticEnabled === false) return { content: [{ type: "text", text: "critic is switched off; /resilience critic on enables it" }], details: {}, terminate: false };
 			const p = (raw ?? {}) as { report?: string };
-			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined));
+			// steering_check of the plan's repository and of the session's, recorded with the verdict: the completion gate reads it
+			const cur = currentStamp(ctx);
+			const steering: NonNullable<CriticVerdict["steering"]> = [];
+			for (const repo of [...new Set([cur.repo, ctx.cwd])]) steering.push((await requestSteeringCheck(pi, repo)) ?? { repo, errors: -1, warnings: -1, unavailable: true });
+			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined), steering);
 			logLine(`critic: ${r.verdict ? `${r.verdict.verdict} run ${r.verdict.runs}` : "no verdict"}`);
 			return { content: [{ type: "text", text: r.text }], details: r.verdict ?? {}, isError: !r.verdict || r.verdict.verdict !== "ok" };
 		},
 	});
-	pi.on("tool_call", (event: { toolName: string; input?: Record<string, unknown> }, ctx: ExtensionContext) => {
-		if (event.toolName !== "goal_complete") return undefined;
-		const cur = currentStamp(ctx);
-		const gate = criticGate(readVerdict(), cur.stamp, state.criticEnabled !== false);
-		if (gate.block) logLine("critic gate: goal_complete blocked");
-		return gate.block ? { block: true, reason: gate.reason } : undefined;
+	pi.on("tool_call", async (event: { toolName: string; input?: Record<string, unknown> }, ctx: ExtensionContext) => {
+		if (event.toolName === "goal_complete") {
+			const cur = currentStamp(ctx);
+			const gate = criticGate(readVerdict(), cur.stamp, state.criticEnabled !== false);
+			if (gate.block) {
+				logLine("critic gate: goal_complete blocked");
+				return { block: true, reason: gate.reason };
+			}
+			const steering = verdictSteeringGate(readVerdict(), state.steeringGate !== false);
+			if (steering.block) logLine("steering gate: goal_complete blocked");
+			return steering.block ? { block: true, reason: steering.reason } : undefined;
+		}
+		if (event.toolName === "bash") {
+			// the commit gate: `git commit` in a directory with a steering root runs steering_check first (deterministic, no model calls)
+			const command = event.input?.command;
+			if (typeof command !== "string" || !COMMIT_RE.test(command)) return undefined;
+			const dirArg = GIT_DIR_RE.exec(command)?.[1];
+			const dir = dirArg ? resolve(ctx.cwd, dirArg.replace(/^"|"$/g, "")) : ctx.cwd;
+			if (!hasSteeringRoot(dir)) return undefined;
+			const decision = commitGateDecision(command, true, await requestSteeringCheck(pi, dir), state.steeringGate !== false);
+			if (decision.log) logLine(decision.log);
+			return decision.block ? { block: true, reason: decision.reason } : undefined;
+		}
+		return undefined;
 	});
 
 	// ---- Self-service reload: the agent presses the button itself --------------------------------------------
@@ -651,6 +740,12 @@ export default function (pi: ExtensionAPI): void {
 			const v = readVerdict();
 			notify(ctx, `resilience: критик (запор goal_complete) ${state.criticEnabled ? "ВКЛ" : "ВЫКЛ"}; вердикт: ${v ? `${v.verdict} от ${v.ts.slice(11, 19)}, прогон ${v.runs}` : "нет"}`);
 		return;
+		}
+		if (args.trim() === "steering off" || args.trim() === "steering on") {
+			state = { ...state, steeringGate: args.trim() === "steering on" };
+			writeState(state);
+			notify(ctx, `resilience: запоры steering (коммит и goal_complete) ${state.steeringGate ? "ВКЛ" : "ВЫКЛ"}`);
+			return;
 		}
 		if (args.trim() === "reload off") {
 			state = { ...state, reloadEnabled: false };
