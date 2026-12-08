@@ -143,7 +143,7 @@ assert(killed === aliveB.pid, "kill: only a watch that asked for it terminates i
 
 // the gate on detached launches: the command classes, the armed watch, the tag, the switch
 const detached = ["start /b train.exe", 'start "" app.exe', "cmd /c start /min x.bat", "python train.py &", "nohup python dump.py > dump.log 2>&1 &", "Start-Process -FilePath trainer.ps1", "schtasks /create /tn t /tr x", "node -e \"spawn('x', { detached: true }).unref()\"", "python dump.py &  # [watch-allow: cheap dump]"];
-const attached = ["npm start", "npm start dev", "python train.py && echo done", "cd /f/x && ls", "echo started", "tasklist | findstr train", "git status", "python train.py"];
+const attached = ["git commit -m \"watch W3: AGENTS.md line and work-system rule for chains that outlive the turn, lessons\"", "git log --oneline | grep detached", "npm start", "npm start dev", "python train.py && echo done", "cd /f/x && ls", "echo started", "tasklist | findstr train", "git status", "python train.py"];
 assert(detached.every(detachedLaunch) && !attached.some(detachedLaunch), "detachedLaunch: the nine detached forms yes, the eight attached ones no");
 const g1 = watchGateDecision("start /b train.exe", 0, true);
 assert(g1.block && /без сторожа/.test(g1.reason) && /\[watch-allow: причина\]/.test(g1.reason) && g1.reason.includes("start /b train.exe"), "gate: a detached launch without a watch is blocked with the command, the instruction and the tag");

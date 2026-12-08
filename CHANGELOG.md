@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2 - 2026-12-08
+
+- The launch gate recognises the node spawn option in its option form only (`detached: true`); the bare word - as in a commit message about chains that outlive the turn - is not a launch (it blocked the first W3 commit).
+
 ## 0.3.1 - 2026-12-08
 
 - The gate on detached launches: a `bash` command that starts a process outliving the call (`start`, `start /b`, `Start-Process`, `Start-Job`, `nohup`, `setsid`, a trailing `&`, `schtasks /create`, `wmic process call create`, `detached`) needs an armed watch of this session, or the tag `[watch-allow: reason]`; a pre-launch check that touches no running process. `/resilience watch-gate on|off`.

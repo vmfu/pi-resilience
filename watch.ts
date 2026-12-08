@@ -228,8 +228,8 @@ export function createWatchService(o: WatchServiceOptions) {
 export const sourcePath = (cwd: string, p: string): string => (isAbsolute(p) ? p : resolve(cwd, p));
 
 // ---- The gate on detached launches -----------------------------------------------------------------------------------------
-/** `start` (new window or /b), Start-Process, Start-Job, nohup, setsid, a trailing `&` (not `&&`), schtasks, wmic, `detached`. */
-const DETACHED_RE = /(?<!\b(?:npm|yarn|pnpm|npx|git) )\bstart(?:\s+(?:"[^"]*"|'[^']*'))?(?:\s+\/(?:b|min)\b)?\s+[^\s]|\bStart-Process\b|\bStart-Job\b|\bnohup\b|\bsetsid\b|(?<!&)&\s*(?:#.*)?$|\bschtasks\s+\/create\b|\bwmic\s+process\s+call\s+create\b|\bdetached\b/i;
+/** `start` (new window or /b), Start-Process, Start-Job, nohup, setsid, a trailing `&` (not `&&`), schtasks, wmic, the node spawn option in its option form only - the bare word, as in a commit message, is not a launch. */
+const DETACHED_RE = /(?<!\b(?:npm|yarn|pnpm|npx|git) )\bstart(?:\s+(?:"[^"]*"|'[^']*'))?(?:\s+\/(?:b|min)\b)?\s+[^\s]|\bStart-Process\b|\bStart-Job\b|\bnohup\b|\bsetsid\b|(?<!&)&\s*(?:#.*)?$|\bschtasks\s+\/create\b|\bwmic\s+process\s+call\s+create\b|\bdetached\s*:\s*true\b/i;
 const ALLOW_TAG_RE = /\[watch-allow:[^\]]*\]/;
 /** Whether a shell command launches a process that outlives the tool call. */
 export const detachedLaunch = (command: string): boolean => DETACHED_RE.test(command);
