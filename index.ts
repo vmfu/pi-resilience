@@ -800,7 +800,9 @@ export default function (pi: ExtensionAPI): void {
 			req.respond({ status: "unavailable", providerId, reason: hint ? "no-model" : "cache-miss", message: hint ? "no model selected" : "no usage-limit error with a reset time seen in this session, or its time has passed" });
 			return;
 		}
-		req.respond({ status: "ready", providerId: USAGE_PROVIDER, source: "refresh", expiresAt: hint.at, report: { providerId: USAGE_PROVIDER, providerName: "Z.ai", capturedAt: hint.capturedAt, source: "resilience: the reset time printed by the last usage-limit error", semantics: { kind: "api-key", label: "coding plan, 5-hour request window" }, buckets: [{ id: "5h-requests", label: "requests in the 5-hour window", modelKeys, remaining: 0, unit: "count", period: "5h", windowMinutes: 300, resetsAt: hint.at }], metrics: [], notes: ["remaining 0 until the reset: the window was exhausted when the hint was captured"] } });
+		// pi-goal accepts a hint only when the report was captured at or after its query began (usage-reset.ts: report.capturedAt < startedAt → unusable): the report is made now, the error's own time goes to the notes
+		const now = Date.now();
+		req.respond({ status: "ready", providerId: USAGE_PROVIDER, source: "refresh", expiresAt: hint.at, report: { providerId: USAGE_PROVIDER, providerName: "Z.ai", capturedAt: now, source: "resilience: the reset time printed by the last usage-limit error", semantics: { kind: "api-key", label: "coding plan, 5-hour request window" }, buckets: [{ id: "5h-requests", label: "requests in the 5-hour window", modelKeys, remaining: 0, unit: "count", period: "5h", windowMinutes: 300, resetsAt: hint.at }], metrics: [], notes: [`remaining 0 until the reset: the window was exhausted when the error was seen at ${new Date(hint.capturedAt).toISOString()}`] } });
 		logLine(`usage hint served: reset at ${new Date(hint.at).toISOString()} for ${modelKeys.join(", ")}`);
 	});
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.12 - 2026-12-08
+
+- Usage hint service: the report's `capturedAt` is the time the report is made, not the time the error was seen — pi-goal accepts a hint only when `capturedAt` is at or after its query began (its `usage-reset.ts`), so every hint of the 2026-12-08 outage was rejected as stale and pi-goal fell back to 15-minute polling (twelve continuations in three hours, each preceded by "usage hint served" in resilience.log). The error's own time goes to the report notes. The test replays pi-goal's acceptance rules; 98 assertions.
+
 ## 0.2.11 - 2026-12-08
 
 Prompt diet, duplicate rules: every `promptGuidelines` bullet that repeated a section or the work system removed (one rule, one home) — the critic gate rule lives in the work system and the tool description; the reload rule in the work system.

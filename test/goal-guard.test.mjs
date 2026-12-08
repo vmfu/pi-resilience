@@ -128,6 +128,14 @@ assert(caps?.status === "ready" && caps.supported === true && caps.measurements.
 const hint = await ask("usage:query:v1", { refresh: true });
 const expectedReset = Date.parse(resetAt.replace(" ", "T") + "+08:00");
 assert(hint?.status === "ready" && hint.report?.buckets?.[0]?.resetsAt === expectedReset && hint.report.buckets[0].modelKeys.join() === "glm-5.4,GLM-5.4" && hint.expiresAt === expectedReset, `usage hint: the reset time the provider printed (UTC+8), keyed to the current model (${hint?.report?.buckets?.[0]?.resetsAt} vs ${expectedReset})`);
+// pi-goal's acceptance rules (its usage-reset.ts), replayed: the live outage of 2026-12-08 polled every 15 minutes because capturedAt was the error's time, earlier than the query
+{
+	const queryStart = Date.now() - 5;
+	const r = hint.report;
+	const b = r.buckets[0];
+	const accepted = hint.status === "ready" && hint.providerId === "zai" && hint.source === "refresh" && hint.expiresAt > queryStart && r.providerId === "zai" && typeof r.providerName === "string" && r.capturedAt >= queryStart && r.capturedAt <= Date.now() && ["consumer-subscription", "api-key", "project"].includes(r.semantics.kind) && b.modelKeys.includes("glm-5.4") && b.remaining <= 0 && b.resetsAt > queryStart && hint.expiresAt > Date.now();
+	assert(accepted, "usage hint: passes pi-goal's acceptance rules — capturedAt not before the query, fresh expiry, scoped to the model, window exhausted, reset in the future");
+}
 const other = await ask("usage:query:v1", { providerId: "openrouter" });
 assert(other?.status === "unavailable" && other.reason === "unsupported", "usage hint: another provider is unsupported, never a wrong hint");
 let foreignAnswered = false;
