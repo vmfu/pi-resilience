@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3 - 2026-12-08
+
+- Tests: the launch forms `Start-Job`, `setsid` and `wmic process call create` have cases; two watches firing in one poll tick wake once (the join); the `watch` tool's refusals (no until, a past until, no message, a log without grep or pid) and a complete registration through the registered handler (goal-guard). README lists every launch form.
+
 ## 0.3.2 - 2026-12-08
 
 - The launch gate recognises the node spawn option in its option form only (`detached: true`); the bare word - as in a commit message about chains that outlive the turn - is not a launch (it blocked the first W3 commit).

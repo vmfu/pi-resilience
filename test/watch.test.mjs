@@ -141,10 +141,25 @@ await new Promise((r) => setTimeout(r, 600));
 killer.tick();
 assert(killed === aliveB.pid, "kill: only a watch that asked for it terminates its PID, at the deadline");
 
+// firings of one poll tick join one wake
+{
+	const jw = [];
+	const js = createWatchService({ file: join(dir, "watches-join.json"), session: () => "sess-J", cwd: () => dir, pollMs: 1000, onWake: (text, firings) => jw.push({ text, n: firings.length }), onLog: () => {} });
+	writeFileSync(join(dir, "join-a.log"), "step\n");
+	const ja = js.add({ log: "join-a.log", grep: "DONE", until: Date.now() + 60_000, message: "a" });
+	const jb = js.add({ file: "join-b.marker", until: Date.now() + 60_000, message: "b" });
+	js.tick();
+	assert(jw.length === 0, "join: nothing fired, nothing sent");
+	writeFileSync(join(dir, "join-a.log"), "DONE\n");
+	writeFileSync(join(dir, "join-b.marker"), "");
+	js.tick();
+	assert(jw.length === 1 && jw[0].n === 2 && jw[0].text.includes(ja.id) && jw[0].text.includes(jb.id), "join: two watches firing in one tick wake once, both named");
+}
+
 // the gate on detached launches: the command classes, the armed watch, the tag, the switch
-const detached = ["start /b train.exe", 'start "" app.exe', "cmd /c start /min x.bat", "python train.py &", "nohup python dump.py > dump.log 2>&1 &", "Start-Process -FilePath trainer.ps1", "schtasks /create /tn t /tr x", "node -e \"spawn('x', { detached: true }).unref()\"", "python dump.py &  # [watch-allow: cheap dump]"];
+const detached = ["Start-Job -ScriptBlock { dump }", "setsid python dump.py &", "wmic process call create \"python dump.py\"", "start /b train.exe", 'start "" app.exe', "cmd /c start /min x.bat", "python train.py &", "nohup python dump.py > dump.log 2>&1 &", "Start-Process -FilePath trainer.ps1", "schtasks /create /tn t /tr x", "node -e \"spawn('x', { detached: true }).unref()\"", "python dump.py &  # [watch-allow: cheap dump]"];
 const attached = ["git commit -m \"watch W3: AGENTS.md line and work-system rule for chains that outlive the turn, lessons\"", "git log --oneline | grep detached", "npm start", "npm start dev", "python train.py && echo done", "cd /f/x && ls", "echo started", "tasklist | findstr train", "git status", "python train.py"];
-assert(detached.every(detachedLaunch) && !attached.some(detachedLaunch), "detachedLaunch: the nine detached forms yes, the eight attached ones no");
+assert(detached.every(detachedLaunch) && !attached.some(detachedLaunch), "detachedLaunch: the twelve detached forms yes, the ten attached ones no");
 const g1 = watchGateDecision("start /b train.exe", 0, true);
 assert(g1.block && /без сторожа/.test(g1.reason) && /\[watch-allow: причина\]/.test(g1.reason) && g1.reason.includes("start /b train.exe"), "gate: a detached launch without a watch is blocked with the command, the instruction and the tag");
 assert(!watchGateDecision("start /b train.exe", 1, true).block, "gate: an armed watch of the session lets the launch through");

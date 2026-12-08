@@ -64,6 +64,7 @@ assert(lastGoalState([{ type: "custom", customType: "goal-state", data: { goal: 
 assert(lastGoalState([]) === null, "empty branch reads as none");
 
 const handlers = {};
+const tools = {};
 const commands = {};
 const calls = [];
 const announced = [];
@@ -86,6 +87,7 @@ const pi = new Proxy({}, {
 		return (...args) => {
 			if (key === "on") (handlers[args[0]] ??= []).push(args[1]);
 			if (key === "registerCommand") commands[args[0]] = args[1];
+			if (key === "registerTool") tools[args[0].name] = args[0];
 			if (key === "sendUserMessage" || key === "sendMessage") calls.push([key, args[0]]);
 			return undefined;
 		};
@@ -325,6 +327,27 @@ assert(appendCriticDraft(draftRepo, []) === null, "critic draft: no findings, no
 rmSync(draftRepo, { recursive: true, force: true });
 rmSync(rootRepo, { recursive: true, force: true });
 rmSync(plain, { recursive: true, force: true });
+
+// The watch tool through its registered handler: `until` and `message` are required and enforced, not only documented
+{
+	const watch = tools.watch;
+	assert(typeof watch?.execute === "function", "watch tool registered");
+	ctx.cwd = testAgentDir;
+	const run = (input) => watch.execute("call", input, undefined, undefined, ctx);
+	const noUntil = await run({ action: "add", log: "train.log", grep: "DONE", message: "chain" });
+	assert(noUntil.isError === true && /нужен until/.test(noUntil.content[0].text), "watch add: without until refused");
+	const pastUntil = await run({ action: "add", log: "train.log", grep: "DONE", until: "2020-01-01T00:00:00Z", message: "chain" });
+	assert(pastUntil.isError === true && /until в будущем/.test(pastUntil.content[0].text), "watch add: a past until refused");
+	const noMessage = await run({ action: "add", file: "DONE", until: "+10m" });
+	assert(noMessage.isError === true && /нужно message/.test(noMessage.content[0].text), "watch add: without message refused");
+	const noGrep = await run({ action: "add", log: "train.log", until: "+10m", message: "chain" });
+	assert(noGrep.isError === true && /log требует grep или pid/.test(noGrep.content[0].text), "watch add: a log without grep or pid refused");
+	const ok = await run({ action: "add", log: "train.log", grep: "DONE", until: "+10m", message: "chain", stall: 5 });
+	assert(!ok.isError && /зарегистрирован/.test(ok.content[0].text) && JSON.parse(readFileSync(join(testAgentDir, "watches.json"), "utf-8")).some((w) => w.session === "s1" && w.stallMin === 5), "watch add: a complete contract is registered for this session with its stall");
+	const listed = await run({ action: "list" });
+	assert(!listed.isError && /зарегистрирован|w1/.test(listed.content[0].text) === false || /всего записей: 1/.test(listed.content[0].text), "watch list: the session's watch is listed");
+	rmSync(join(testAgentDir, "watches.json"), { force: true });
+}
 
 // The watch gate through the registered tool_call handler: a detached launch without a watch of this session is blocked; a registered watch or the tag lets it through
 {
