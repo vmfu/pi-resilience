@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0 - 2026-12-08
+
+- Watches: liveness contracts for work that outlives the turn. The `watch` tool registers a detached chain's sources (a marker regex in a log, a marker file, a PID), its required deadline (`until`) and its stall (`--stall`, default 30 minutes); a poller (30 s, zero model calls) wakes the registering session once, with the facts (last line, bytes since registration, minutes silent, PID alive), through `sendMessage` with `triggerTurn` — queued as a follow-up while the agent runs, re-armed after a crash and reopen because the registry (`watches.json`) is read every tick and scoped by session id. `watch list|cancel|extend`, `/resilience watch [list|cancel <id>]`. `kill` is opt-in per watch at the deadline: the harness never terminates what did not declare itself dead. 28 assertions on five real sources.
+
 ## 0.2.12 - 2026-12-08
 
 - Usage hint service: the report's `capturedAt` is the time the report is made, not the time the error was seen — pi-goal accepts a hint only when `capturedAt` is at or after its query began (its `usage-reset.ts`), so every hint of the 2026-12-08 outage was rejected as stale and pi-goal fell back to 15-minute polling (twelve continuations in three hours, each preceded by "usage hint served" in resilience.log). The error's own time goes to the report notes. The test replays pi-goal's acceptance rules; 98 assertions.

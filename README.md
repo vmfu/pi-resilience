@@ -32,6 +32,11 @@ From a checkout: `pi install /path/to/pi-resilience`. Requires pi 1.7.0 or newer
 | `/resilience resume` | The scheduled continuation, if any |
 | `/resilience resume cancel` | Cancel it |
 | `/resilience crash-test` | Crash pi on purpose in 3 s to exercise the supervisor and the crash feed |
+| `/resilience watch` | The watches: every source, deadline and state; `/resilience watch cancel <id>` cancels one |
+
+## Watches
+
+Work that outlives the turn — a detached dump, trainer or A/B chain — is launched with a liveness contract, registered by the agent with the `watch` tool: `add --log <path> --grep <regex>` (or `--file <path>`, or `--pid <n>`), `until` (ISO, `HH:MM` or `+90m`; required), `message` (what to do when woken), `stall` (minutes the log may stay unchanged, default 30), `kill` (opt-in: terminate the PID at the deadline). A poller reads the registry (`watches.json`, scoped by session id) every 30 seconds and spends no model calls; a marker line, a marker file, the exit of the PID, the stall or the deadline wakes the registering session once, in a turn that starts with the facts (last line, bytes since registration, minutes silent, PID alive) and the registered instruction. While the agent runs the wake queues as a follow-up; after a crash and reopen the registry is read again and the watch is armed. The harness never terminates what did not declare itself dead: only a watch with `kill` acts, at its own deadline. `watch list`, `watch cancel <id>`, `watch extend <id> --until <time>`.
 
 ## Optional supervisor
 

@@ -17,6 +17,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
+import { createWatchService, fmtUntil, parseUntil } from "./watch.js";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 interface CrashRecord {
@@ -160,6 +161,8 @@ export const RETRY_MS = Number(process.env.PI_RESILIENCE_RETRY_MS) || 15 * 60_00
 export const LADDER: number[] = [1 / 15, 3 / 15, 8 / 15, 1].map((k) => Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(k * RETRY_MS)));
 /** A usage limit is retried at this step (20 minutes by default) or at the reset time the provider names. */
 export const LIMIT_STEP_MS = Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(RETRY_MS * 4 / 3));
+/** How often the watch poller reads the registry and the watched sources; no model calls. */
+export const WATCH_POLL_MS = Number(process.env.PI_WATCH_POLL_MS) || 30_000;
 const fmtPeriod = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} мин` : ms < 1000 ? `${ms} мс` : `${Math.round(ms / 1000)} с`);
 // ---- Critic: one bounded review before a goal closes ---------------------------------------------------------------------------
 export interface CriticFinding {
@@ -521,6 +524,29 @@ export default function (pi: ExtensionAPI): void {
 	let reloadRequested = false;
 	const recent = new Map<string, number>();
 
+	// ---- Watches: liveness contracts for work that outlives the turn --------------------------------------------------------
+	// The poller spends no model calls; a firing wakes this session once, with the facts, through the same door the
+	// resurrect and the feeds use: `sendMessage` with triggerTurn while idle, queued as a follow-up while the agent runs.
+	const watchService = createWatchService({
+		file: join(agentDir(), "watches.json"),
+		session: () => { try { return currentCtx?.sessionManager.getSessionId() ?? null; } catch { return null; } },
+		cwd: () => { try { return currentCtx?.cwd ?? process.cwd(); } catch { return process.cwd(); } },
+		pollMs: WATCH_POLL_MS,
+		onLog: logLine,
+		kill: (pid) => process.kill(pid), // only a watch with `kill` at its own deadline: what declared itself dead
+		onWake: (text, firings) => {
+			try {
+				pi.sendMessage({ customType: "watch", content: text, display: true, details: { firings: firings.map((f) => ({ id: f.watch.id, reason: f.reason })) } }, { deliverAs: "followUp", triggerTurn: true });
+			} catch {
+				/* stale pi object after reload */
+			}
+			notify(currentCtx, `Сторож: ${firings.map((f) => `${f.watch.id} — ${f.reason}`).join(", ")}`, "warning");
+		},
+	});
+	pi.on("session_shutdown", () => watchService.stop());
+	const watchSummary = (w: ReturnType<typeof watchService.list>[number]): string => `${w.id} ${w.state}${w.reason ? ` (${w.reason})` : ""} · ${w.log ? `лог ${w.log}${w.grep ? ` /${w.grep}/` : ""}` : w.file ? `файл ${w.file}` : `PID ${w.pid}`} · до ${fmtUntil(w.until)} · stall ${w.stallMin} мин · ${w.session.slice(0, 8)} · ${w.message.slice(0, 80)}`;
+	const WATCH_USAGE = "watch add: --log <path> --grep <regex> | --file <path> | --pid <n>; until (ISO, HH:MM or +90m) and message are required; stall (minutes, default 30); kill only by decision. Actions: add, list, cancel <id>, extend <id> --until <time>.";
+
 	/** One door for everything that goes wrong: deduplicated, rate limited, always ends in the agent's context. */
 	const feed = (item: Feed): void => {
 		const now = Date.now();
@@ -541,6 +567,8 @@ export default function (pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event: unknown, ctx: ExtensionContext) => {
 		currentCtx = ctx;
+		// the watch poller: reads watches.json every tick, so a registry written before a crash is armed again here
+		watchService.start();
 		// Reminders (`/resilience remind <YYYY-MM-DD> <text>`): due ones are shown once, without starting a turn.
 		try {
 			const reminders = readJson<Reminder[]>(remindersFile(), []);
@@ -834,6 +862,55 @@ export default function (pi: ExtensionAPI): void {
 			return { content: [{ type: "text", text: r.text }], details: r.verdict ?? {}, isError: !r.verdict || r.verdict.verdict !== "ok" };
 		},
 	});
+	// ---- The watch tool: the agent registers, lists, cancels and extends the liveness contracts --------------------------
+	const sessionId = (ctx: ExtensionContext): string => { try { return ctx.sessionManager.getSessionId(); } catch { return ""; } };
+	pi.registerTool({
+		name: "watch",
+		label: "Watch",
+		description: "A liveness contract for work that outlives the turn: wake this session when a detached chain writes a marker to a log, its marker file appears, its PID exits, its log falls silent or its deadline passes — the wake carries the facts. Register before launching a detached process; the gate blocks a launch without one.",
+		promptSnippet: "Watches for detached chains",
+		parameters: Type.Object({
+			action: Type.String({ description: "add, list, cancel or extend" }),
+			id: Type.Optional(Type.String({ description: "The watch id for cancel and extend" })),
+			log: Type.Optional(Type.String({ description: "Log to poll: the last 4 KB are matched against grep and watched for silence" })),
+			grep: Type.Optional(Type.String({ description: "Regex that marks the chain finished or failed (DONE|FAIL|Traceback)" })),
+			file: Type.Optional(Type.String({ description: "Marker file whose appearance is the event" })),
+			pid: Type.Optional(Type.Number({ description: "Process whose exit is the event" })),
+			until: Type.Optional(Type.String({ description: "Deadline as ISO, HH:MM or +90m: the wake comes even when nothing happened; required for add" })),
+			stall: Type.Optional(Type.Number({ description: "Minutes the log may stay unchanged before the stall wake; default 30" })),
+			message: Type.Optional(Type.String({ description: "What to do when woken, with the plan's task named; required for add" })),
+			kill: Type.Optional(Type.Boolean({ description: "Terminate the PID at the deadline — only for cheap chains, by decision" })),
+		}),
+		async execute(_id, raw, _signal, _onUpdate, ctx) {
+			const p = (raw ?? {}) as { action?: string; id?: string; log?: string; grep?: string; file?: string; pid?: number; until?: string; stall?: number; message?: string; kill?: boolean };
+			const action = (p.action ?? "list").trim();
+			const mine = watchService.list().filter((w) => w.session === sessionId(ctx));
+			if (action === "list") {
+				const armed = mine.filter((w) => w.state === "armed");
+				return { content: [{ type: "text", text: (armed.length ? armed.map(watchSummary).join("\n") : "активных сторожей нет") + `\nвсего записей: ${mine.length}; опрос каждые ${Math.round(WATCH_POLL_MS / 1000)} с` }], details: { armed: armed.length } };
+			}
+			if (action === "cancel") {
+				const w = p.id ? watchService.cancel(p.id) : null;
+				return w ? { content: [{ type: "text", text: `сторож ${w.id} отменён` }], details: { id: w.id } } : { content: [{ type: "text", text: `сторож ${p.id ?? "?"} не найден среди сторон этой сессии; watch list` }], isError: true, details: {} };
+			}
+			if (action === "extend") {
+				const until = p.until ? parseUntil(p.until, Date.now()) : null;
+				const w = p.id && until ? watchService.extend(p.id, until) : null;
+				return w ? { content: [{ type: "text", text: `сторож ${w.id}: дедлайн продлён до ${fmtUntil(w.until)}` }], details: { id: w.id, until: w.until } } : { content: [{ type: "text", text: `нужны id и until в будущем; ${WATCH_USAGE}` }], isError: true, details: {} };
+			}
+			if (action === "add") {
+				const until = p.until ? parseUntil(p.until, Date.now()) : null;
+				const untilOk = until !== null && until > Date.now();
+				const source = p.log || p.file || p.pid;
+				if (!untilOk || !p.message?.trim() || !source || (p.log && !p.grep && !p.pid)) {
+					return { content: [{ type: "text", text: `сторож не зарегистрирован: ${!source ? "нужен источник — log (+grep или pid), file или pid; " : ""}${!untilOk ? "нужен until в будущем; " : ""}${!p.message?.trim() ? "нужно message; " : ""}${p.log && !p.grep && !p.pid ? "log требует grep или pid; " : ""}${WATCH_USAGE}` }], isError: true, details: {} };
+			}
+				const w = watchService.add({ log: p.log, grep: p.grep, file: p.file, pid: p.pid, until: until as number, stallMin: p.stall, message: p.message.trim(), kill: p.kill === true });
+				return { content: [{ type: "text", text: `сторож ${w.id} зарегистрирован до ${fmtUntil(w.until)}: ${w.log ? `лог ${w.log}${w.grep ? ` /${w.grep}/` : ""}` : w.file ? `файл ${w.file}` : ""}${w.pid ? ` PID ${w.pid}` : ""}; stall ${w.stallMin} мин${w.kill ? "; процесс будет завершён на дедлайне" : ""}. Запускай цепочку.` }], details: { id: w.id, until: w.until } };
+			}
+			return { content: [{ type: "text", text: `неизвестное действие ${action}; ${WATCH_USAGE}` }], isError: true, details: {} };
+		},
+	});
 	pi.on("tool_call", async (event: { toolName: string; input?: Record<string, unknown> }, ctx: ExtensionContext) => {
 		if (event.toolName === "goal_complete") {
 			const cur = currentStamp(ctx);
@@ -925,6 +1002,17 @@ export default function (pi: ExtensionAPI): void {
 			const v = readVerdict();
 			notify(ctx, `resilience: критик (запор goal_complete) ${state.criticEnabled ? "ВКЛ" : "ВЫКЛ"}; вердикт: ${v ? `${v.verdict} от ${v.ts.slice(11, 19)}, прогон ${v.runs}` : "нет"}`);
 		return;
+		}
+		if (args.trim() === "watch" || args.trim().startsWith("watch ")) {
+			const rest = args.trim().slice(5).trim();
+			if (rest.startsWith("cancel ")) {
+				const w = watchService.cancel(rest.slice(7).trim());
+				notify(ctx, w ? `resilience: сторож ${w.id} отменён` : "resilience: сторож не найден");
+				return;
+			}
+			const all = watchService.list();
+			notify(ctx, all.length ? all.map(watchSummary).join("\n") : "resilience: сторожей нет; агент регистрирует их инструментом watch");
+			return;
 		}
 		if (args.trim() === "steering off" || args.trim() === "steering on") {
 			state = { ...state, steeringGate: args.trim() === "steering on" };
