@@ -808,10 +808,10 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "critic",
 		label: "Critic",
-		description: "One bounded review of the plan and its evidence table by the `critic` subagent (glm-5.4 in a fresh context, at most 20 tool calls): every row against the real state, findings as `kind: text`, then VERDICT ok or not_ok. goal_complete stays blocked until this tool records ok for the current plan state; call it once more after fixing. Switch: /resilience critic on|off.",
+		description: "One bounded review of the plan and its evidence by the critic subagent before goal_complete; pass the agent's test results to analyse; followUp for a delta review after a not_ok.",
 		promptSnippet: "Bounded plan review before goal_complete",
 		promptGuidelines: ["Call critic before goal_complete: the gate stays shut without a fresh ok verdict; fix what it finds, call it once more, and if the same finding repeats call goal_wait with the question for the operator."],
-		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })), testResults: Type.Optional(Type.String({ description: "The latest test outputs (summaries with counts); the critic analyses them instead of re-running the suites" })), followUp: Type.Optional(Type.Boolean({ description: "A delta review after a not_ok: verify the previous findings against the current state, one sonic test, at most 5 tool calls" })), force: Type.Optional(Type.Boolean({ description: "Run even after three not_ok verdicts in a row — only by the operator's decision" })) }),
+		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })), testResults: Type.Optional(Type.String({ description: "The latest test outputs (summaries with counts); the critic analyses them instead of" })), followUp: Type.Optional(Type.Boolean({ description: "A delta review after a not_ok: verify the previous findings against the current state," })), force: Type.Optional(Type.Boolean({ description: "Run even after three not_ok verdicts in a row — only by the operator's decision" })) }),
 		async execute(_id, raw, signal, _onUpdate, ctx) {
 			if (state.criticEnabled === false) return { content: [{ type: "text", text: "critic is switched off; /resilience critic on enables it" }], details: {}, terminate: false };
 			const p = (raw ?? {}) as { report?: string; testResults?: string; followUp?: boolean; force?: boolean };
@@ -881,7 +881,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "reload",
 		label: "Reload",
-		description: "Reload extensions, skills, prompts and context files after this response ends, the same flow as /reload. Use it at the end of a turn that changed extension code on disk, when the live tool schema is older than the code; check the live schema with describeTool first to avoid needless reloads. Switch: /resilience reload on|off.",
+		description: "Reload extensions, skills, prompts and context files after this response ends; call it last in a turn that changed extension code on disk.",
 		promptSnippet: "Self-service /reload after this turn (extensions, skills, prompts, context files)",
 		promptGuidelines: ["Use reload once a turn has shipped an extension change and the live schema lags behind the code on disk; the reload happens after the agent settles, so finish the turn right after calling it."],
 		parameters: Type.Object({}),
@@ -1006,7 +1006,7 @@ export default function (pi: ExtensionAPI): void {
 		notify(ctx, lines.join("\n"));
 	};
 	pi.registerCommand("crashes", { description: "Crash records pi kept (last 5) and the resilience state", handler: report });
-	pi.registerCommand("resilience", { description: "Resilience state and feeds. `crash-test` crashes pi on purpose in 3 s to exercise the supervisor and the crash feed", handler: report });
+	pi.registerCommand("resilience", { description: "Resilience state and feeds", handler: report });
 }
 
 // Type-check: npm install && npx tsc -p tsconfig.json (devDependencies pin the types pi 1.7.0 ships); the extension copies fall back to ../tsconfig.json; node_modules sit next to every copy.

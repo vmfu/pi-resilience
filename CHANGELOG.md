@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.10 - 2026-12-08
+
+Prompt diet (fixed per-request overhead of the harness, measured by pi-setup scripts/prompt-size.mjs): `critic` and `reload` descriptions to two sentences.
+
 ## 0.2.9 - 2026-12-07
 
 - Usage hint service on the public bus (`usage:query:v1`, `usage:capabilities:v1`): pi-goal reads a reset hint only from there and otherwise polls every 15 minutes — seen live as ten continuation attempts before a reset; resilience answers for zai with the reset time the error printed (UTC+8), one bucket keyed to the current model. The scope (session object and id), unknown providers and foreign sessions are handled per the protocol.
