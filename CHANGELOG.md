@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4 - 2026-12-08
+
+- The grep matches only what the log gained after the registration (`sizeAtAdd` slices the tail): a marker left by an earlier run of the chain no longer fires the watch on its first tick — the live case of 2026-12-08, two stale wakes on an old `W25_FAIL` line. A file rewritten smaller than at registration is read as all new.
+- A cancel or an extension that lands in the registry while a tick evaluates is no longer overwritten: the tick applies its firings to a fresh read and only to the watches still armed there (a cancelled watch never fires; a deadline extended past the moment does not fire).
+- The wake's stamp carries the local time next to UTC; `watch add` names the other armed watches on the same source. Cancels and extensions are stamped in the registry and logged, so the order of events is provable afterwards; the event fact says the match is in the lines written after the registration, with the new byte count.
+
 ## 0.3.3 - 2026-12-08
 
 - Tests: the launch forms `Start-Job`, `setsid` and `wmic process call create` have cases; two watches firing in one poll tick wake once (the join); the `watch` tool's refusals (no until, a past until, no message, a log without grep or pid) and a complete registration through the registered handler (goal-guard). README lists every launch form.

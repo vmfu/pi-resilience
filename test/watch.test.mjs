@@ -1,7 +1,7 @@
 // The watch service against real sources: five wake reasons, one wake per watch, session scoping, re-arm after a
 // simulated crash. Compiles index.ts (and watch.ts through it) with the extensions tsconfig, like goal-guard.test.mjs.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readSync, closeSync, statSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -30,6 +30,7 @@ const assert = (cond, message) => {
 	console.log("ok:", message);
 };
 const dir = mkdtempSync(join(tmpdir(), "watch-test-"));
+const readTailOf = (p, bytes) => { const fd = openSync(p, "r"); try { const size = statSync(p).size; const start = Math.max(0, size - bytes); const buf = Buffer.alloc(size - start); readSync(fd, buf, 0, buf.length, start); return buf.toString("utf-8"); } finally { closeSync(fd); } };
 const file = join(dir, "watches.json");
 const log = join(dir, "train.log");
 const now0 = Date.parse("2026-12-08T13:47:00Z");
@@ -150,10 +151,58 @@ assert(killed === aliveB.pid, "kill: only a watch that asked for it terminates i
 	const jb = js.add({ file: "join-b.marker", until: Date.now() + 60_000, message: "b" });
 	js.tick();
 	assert(jw.length === 0, "join: nothing fired, nothing sent");
-	writeFileSync(join(dir, "join-a.log"), "DONE\n");
+	appendFileSync(join(dir, "join-a.log"), "DONE\n");
 	writeFileSync(join(dir, "join-b.marker"), "");
 	js.tick();
 	assert(jw.length === 1 && jw[0].n === 2 && jw[0].text.includes(ja.id) && jw[0].text.includes(jb.id), "join: two watches firing in one tick wake once, both named");
+}
+
+// a marker left by an earlier run of the chain (before the registration) never fires; only new lines do
+{
+	const stale = join(dir, "stale-marker.log");
+	writeFileSync(stale, "01:04:38 W25_FAIL: GPU не в паспорте\n");
+	const sw = [];
+	const ss = createWatchService({ file: join(dir, "watches-stale.json"), session: () => "sess-S", cwd: () => dir, pollMs: 1000, onWake: (text, firings) => sw.push({ text, n: firings.length }), onLog: () => {} });
+	const s1 = ss.add({ log: "stale-marker.log", grep: "W25_DONE|W25_FAIL", until: Date.now() + 60_000, message: "stale" });
+	ss.tick();
+	assert(sw.length === 0 && ss.list().find((w) => w.id === s1.id)?.state === "armed", "stale marker: a FAIL line written before the registration does not fire");
+	writeFileSync(stale, "01:04:38 W25_FAIL: GPU не в паспорте\n01:30:00 run 1/8 started\n");
+	ss.tick();
+	assert(sw.length === 0, "stale marker: progress lines after the registration do not fire either");
+	appendFileSync(stale, "01:40:00 W25_DONE\n");
+	ss.tick();
+	assert(sw.length === 1 && sw[0].text.includes("W25_DONE") && !sw[0].text.includes("01:04:38"), "stale marker: a new marker fires with only the new line named");
+	// a rewritten file (smaller than at registration) counts as all new
+	const rw = [];
+	const rs = createWatchService({ file: join(dir, "watches-rewritten.json"), session: () => "sess-R", cwd: () => dir, pollMs: 1000, onWake: (text) => rw.push(text), onLog: () => {} });
+	const long = join(dir, "rewritten.log");
+	writeFileSync(long, "x".repeat(500) + "\n");
+	rs.add({ log: "rewritten.log", grep: "W25_FAIL", until: Date.now() + 60_000, message: "r" });
+	writeFileSync(long, "W25_FAIL: truncated and rewritten\n");
+	rs.tick();
+	assert(rw.length === 1, "stale marker: a file rewritten smaller than at registration is read as all new");
+}
+
+// a cancel that lands while the tick evaluates is not overwritten: the cancelled watch does not fire
+{
+	const race = join(dir, "race.log");
+	writeFileSync(race, "step\n");
+	const rw = [];
+	const hook = { ...{ exists: (p) => existsSync(p), size: (p) => statSync(p).size, mtime: (p) => statSync(p).mtimeMs, pidAlive: () => true }, tail: (p, bytes) => readTailOf(p, bytes) };
+	const rs = createWatchService({ file: join(dir, "watches-race.json"), session: () => "sess-RACE", cwd: () => dir, pollMs: 1000, fs: hook, onWake: (text) => rw.push(text), onLog: () => {} });
+	const r1 = rs.add({ log: "race.log", grep: "DONE", until: Date.now() + 60_000, message: "r" });
+	appendFileSync(race, "DONE\n");
+	// the cancel happens inside the evaluation, between the tick's read and its write
+	hook.tail = (p, bytes) => { rs.cancel(r1.id); return readTailOf(p, bytes); };
+	const applied = rs.tick();
+	const after = rs.list().find((w) => w.id === r1.id);
+	assert(applied.length === 0 && rw.length === 0 && after?.state === "cancelled", "race: a cancel during the tick wins — nothing fires, the registry keeps cancelled");
+	hook.tail = (p, bytes) => readTailOf(p, bytes);
+	const r2 = rs.add({ log: "race.log", grep: "DONE", until: Date.now() + 60_000, message: "r2" });
+	appendFileSync(race, "DONE again\n");
+	hook.tail = (p, bytes) => { rs.extend(r2.id, Date.now() + 60_000); return readTailOf(p, bytes); };
+	assert(rs.tick().length === 1, "race: an extend during the tick does not suppress an event firing");
+	hook.tail = (p, bytes) => readTailOf(p, bytes);
 }
 
 // the gate on detached launches: the command classes, the armed watch, the tag, the switch

@@ -24,6 +24,8 @@ export interface Watch {
 	kill?: boolean;
 	state: "armed" | "fired" | "cancelled";
 	firedAt?: number;
+	cancelledAt?: number;
+	extendedAt?: number;
 	reason?: WatchReason;
 	sizeAtAdd?: number;
 }
@@ -104,6 +106,12 @@ export function evaluate(w: Watch, now: number, fs: FsLike = defaultFs): Firing 
 	const size = logPath && logExists ? fs.size(logPath) : null;
 	const mtime = logPath && logExists ? fs.mtime(logPath) : null;
 	const tail = logPath && logExists ? fs.tail(logPath, TAIL_BYTES) : "";
+	// Only what was written after the registration counts: a marker left by an earlier run of the chain must not wake
+	// anyone. The tail is the last TAIL_BYTES; its start offset and the registration size tell where the new text begins.
+	// A file smaller than at registration was rewritten (truncated, rotated): all of it is new.
+	const tailStart = size === null ? 0 : Math.max(0, size - TAIL_BYTES);
+	const newFrom = size !== null && size < (w.sizeAtAdd ?? 0) ? 0 : Math.max(tailStart, w.sizeAtAdd ?? 0);
+	const fresh = size === null || size <= newFrom ? "" : tail.slice(Math.max(0, newFrom - tailStart));
 	const pidAlive = w.pid ? fs.pidAlive(w.pid) : null;
 	const factLine = (): string[] => {
 		if (logPath) facts.push(logExists ? `лог ${w.log}: +${Math.max(0, (size ?? 0) - (w.sizeAtAdd ?? 0))} байт с регистрации, молчит ${mtime === null ? "?" : Math.max(0, (now - mtime) / 60_000).toFixed(1)} мин` : `лог ${w.log} ещё не существует`);
@@ -114,8 +122,8 @@ export function evaluate(w: Watch, now: number, fs: FsLike = defaultFs): Firing 
 	// 1. the event: a marker line, a marker file, the exit of the PID
 	if (w.grep && logExists) {
 		const re = safeRe(w.grep);
-		const hit = tail.split("\n").filter((l) => re.test(l)).slice(-3);
-		if (hit.length) return { watch: w, reason: "event", facts: [`совпало /${w.grep}/: ${hit.map((l) => l.trim().slice(0, 160)).join(" | ")}`, ...factLine()] };
+		const hit = fresh.split("\n").filter((l) => re.test(l)).slice(-3);
+		if (hit.length) return { watch: w, reason: "event", facts: [`совпало /${w.grep}/ в строках, дописанных после регистрации (+${size! - (w.sizeAtAdd ?? 0)} байт): ${hit.map((l) => l.trim().slice(0, 160)).join(" | ")}`, ...factLine()] };
 	}
 	if (w.file && fs.exists(resolve(w.cwd, w.file))) return { watch: w, reason: "event", facts: [`появился файл ${w.file}`, ...factLine()] };
 	if (pidAlive === false) return { watch: w, reason: "event", facts: [`процесс PID ${w.pid} завершился`, ...factLine()] };
@@ -134,7 +142,10 @@ const REASON_LABEL: Record<WatchReason, string> = { event: "событие", dea
 
 /** One waking message for the firings of a tick: what fired, when, the facts, the registered instruction. */
 export function wakeMessage(firings: Firing[], now: number): string {
-	const stamp = new Date(now).toISOString().replace("T", " ").slice(0, 19) + "Z";
+	const d = new Date(now);
+	const pad = (n: number): string => String(n).padStart(2, "0");
+	const local = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+	const stamp = `${d.toISOString().replace("T", " ").slice(0, 19)}Z (${local} по местному времени)`;
 	const blocks = firings.map((f) => `**Сторож \`${f.watch.id}\` сработал — ${REASON_LABEL[f.reason]}** · ${stamp}\n\n${f.facts.map((x) => `- ${x}`).join("\n")}\n\nЗарегистрировано: ${f.watch.message}`);
 	const ids = firings.map((f) => `\`${f.watch.id}\``).join(", ");
 	return `${blocks.join("\n\n---\n\n")}\n\nЗадача: проверь состояние цепочки (хвост лога, процесс), реши — продлить сторож (\`watch extend\`), отменить, починить или продолжить работу — и действуй. Сторожа: ${ids}.`;
@@ -187,23 +198,34 @@ export function createWatchService(o: WatchServiceOptions) {
 	const tick = (): Firing[] => {
 		const list = read();
 		const t = now();
-		const firings: Firing[] = [];
+		const fired: Firing[] = [];
 		for (const w of list) {
 			if (w.state !== "armed" || !mine(w)) continue;
 			const f = evaluate(w, t, fs);
-			if (!f) continue;
+			if (f) fired.push(f);
+		}
+		if (!fired.length) return [];
+		// A cancel or an extension may have landed in the registry while this tick evaluated: apply the firings to a fresh
+		// read, and only to the watches still armed there — a cancelled watch never fires, an extended one keeps its deadline.
+		const fresh = read();
+		const byId = new Map(fresh.map((w) => [w.id, w]));
+		const applied: Firing[] = [];
+		for (const f of fired) {
+			const w = byId.get(f.watch.id);
+			if (!w || w.state !== "armed" || !mine(w)) continue;
+			if (f.reason === "deadline" && t < w.until) continue; // extended past this moment during the tick
 			w.state = "fired";
 			w.firedAt = t;
 			w.reason = f.reason;
 			if (f.reason === "deadline" && w.kill && w.pid) { try { o.kill?.(w.pid); } catch { /* the process is gone */ } }
-			firings.push(f);
+			applied.push({ ...f, watch: w });
 		}
-		if (firings.length) {
-			write(list);
-			o.onLog?.(`watch fired: ${firings.map((f) => `${f.watch.id}:${f.reason}`).join(", ")}`);
-			try { o.onWake(wakeMessage(firings, t), firings); } catch (e) { o.onLog?.(`watch wake failed: ${String(e).slice(0, 160)}`); }
+		if (applied.length) {
+			write(fresh);
+			o.onLog?.(`watch fired: ${applied.map((f) => `${f.watch.id}:${f.reason}`).join(", ")}${applied.length < fired.length ? ` (${fired.length - applied.length} skipped: no longer armed)` : ""}`);
+			try { o.onWake(wakeMessage(applied, t), applied); } catch (e) { o.onLog?.(`watch wake failed: ${String(e).slice(0, 160)}`); }
 		}
-		return firings;
+		return applied;
 	};
 	return {
 		tick,
@@ -219,8 +241,8 @@ export function createWatchService(o: WatchServiceOptions) {
 			o.onLog?.(`watch added: ${w.id} ${w.log ?? w.file ?? `pid ${w.pid}`} until ${fmtUntil(w.until)}`);
 			return w;
 		},
-		cancel: (id: string): Watch | null => { const list = read(); const w = list.find((x) => x.id === id); if (!w || !mine(w)) return null; w.state = "cancelled"; write(list); return w; },
-		extend: (id: string, until: number): Watch | null => { const list = read(); const w = list.find((x) => x.id === id); if (!w || !mine(w)) return null; w.until = until; if (w.state === "fired" && w.reason === "deadline") { w.state = "armed"; delete w.reason; } write(list); return w; },
+		cancel: (id: string): Watch | null => { const list = read(); const w = list.find((x) => x.id === id); if (!w || !mine(w)) return null; w.state = "cancelled"; w.cancelledAt = now(); write(list); o.onLog?.(`watch cancelled: ${id} (was ${w.reason ?? "armed"})`); return w; },
+		extend: (id: string, until: number): Watch | null => { const list = read(); const w = list.find((x) => x.id === id); if (!w || !mine(w)) return null; w.until = until; w.extendedAt = now(); if (w.state === "fired" && w.reason === "deadline") { w.state = "armed"; delete w.reason; } write(list); o.onLog?.(`watch extended: ${id} until ${fmtUntil(until)}`); return w; },
 	};
 }
 

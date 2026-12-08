@@ -934,7 +934,7 @@ export default function (pi: ExtensionAPI): void {
 					return { content: [{ type: "text", text: `сторож не зарегистрирован: ${!source ? "нужен источник — log (+grep или pid), file или pid; " : ""}${!untilOk ? "нужен until в будущем; " : ""}${!p.message?.trim() ? "нужно message; " : ""}${p.log && !p.grep && !p.pid ? "log требует grep или pid; " : ""}${WATCH_USAGE}` }], isError: true, details: {} };
 			}
 				const w = watchService.add({ log: p.log, grep: p.grep, file: p.file, pid: p.pid, until: until as number, stallMin: p.stall, message: p.message.trim(), kill: p.kill === true });
-				return { content: [{ type: "text", text: `сторож ${w.id} зарегистрирован до ${fmtUntil(w.until)}: ${w.log ? `лог ${w.log}${w.grep ? ` /${w.grep}/` : ""}` : w.file ? `файл ${w.file}` : ""}${w.pid ? ` PID ${w.pid}` : ""}; stall ${w.stallMin} мин${w.kill ? "; процесс будет завершён на дедлайне" : ""}. Запускай цепочку.` }], details: { id: w.id, until: w.until } };
+				return { content: [{ type: "text", text: `сторож ${w.id} зарегистрирован до ${fmtUntil(w.until)}: ${w.log ? `лог ${w.log}${w.grep ? ` /${w.grep}/` : ""}` : w.file ? `файл ${w.file}` : ""}${w.pid ? ` PID ${w.pid}` : ""}; stall ${w.stallMin} мин${w.kill ? "; процесс будет завершён на дедлайне" : ""}${(() => { const same = mine.filter((o) => o.id !== w.id && o.state === "armed" && ((w.log && o.log === w.log) || (w.pid && o.pid === w.pid))); return same.length ? `. Внимание: тот же источник уже сторожат ${same.map((o) => o.id).join(", ")} —.cancel их, если это повторная регистрация` : ""; })()}. Запускай цепочку.` }], details: { id: w.id, until: w.until } };
 			}
 			return { content: [{ type: "text", text: `неизвестное действие ${action}; ${WATCH_USAGE}` }], isError: true, details: {} };
 		},
