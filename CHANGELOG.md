@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 - 2026-12-08
+
+- The gate on detached launches: a `bash` command that starts a process outliving the call (`start`, `start /b`, `Start-Process`, `Start-Job`, `nohup`, `setsid`, a trailing `&`, `schtasks /create`, `wmic process call create`, `detached`) needs an armed watch of this session, or the tag `[watch-allow: reason]`; a pre-launch check that touches no running process. `/resilience watch-gate on|off`.
+- Silence inside a turn: a tool call with no update for `SILENT_MINUTES` (default 60; `PI_SILENCE_MINUTES`) is reported once - to the log, to the UI and queued for the next turn - and never interrupted: a long legitimate job must not be cut.
+- One watch, two consumers: the armed watches are registered as background work in the pi-subagents registry (created in its documented shape when absent), so `bg_wait` inside a turn waits on the same watch that wakes the session between turns; `reconcile` ticks.
+- End to end in a real headless session (pi-setup `scripts/watch-e2e.mjs`, 4 model requests): the provider listed, a detached launch blocked, a marker written by a detached process waking a turn 0.4 s later (the model read the log and cancelled the watch itself), a 75 s call reported silent at the threshold and run to its end. watch.test.mjs 41 assertions, goal-guard 104.
+
 ## 0.3.0 - 2026-12-08
 
 - Watches: liveness contracts for work that outlives the turn. The `watch` tool registers a detached chain's sources (a marker regex in a log, a marker file, a PID), its required deadline (`until`) and its stall (`--stall`, default 30 minutes); a poller (30 s, zero model calls) wakes the registering session once, with the facts (last line, bytes since registration, minutes silent, PID alive), through `sendMessage` with `triggerTurn` — queued as a follow-up while the agent runs, re-armed after a crash and reopen because the registry (`watches.json`) is read every tick and scoped by session id. `watch list|cancel|extend`, `/resilience watch [list|cancel <id>]`. `kill` is opt-in per watch at the deadline: the harness never terminates what did not declare itself dead. 28 assertions on five real sources.

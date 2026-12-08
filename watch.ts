@@ -226,3 +226,59 @@ export function createWatchService(o: WatchServiceOptions) {
 
 /** Absolute path of a watch source against the session's cwd. */
 export const sourcePath = (cwd: string, p: string): string => (isAbsolute(p) ? p : resolve(cwd, p));
+
+// ---- The gate on detached launches -----------------------------------------------------------------------------------------
+/** `start` (new window or /b), Start-Process, Start-Job, nohup, setsid, a trailing `&` (not `&&`), schtasks, wmic, `detached`. */
+const DETACHED_RE = /(?<!\b(?:npm|yarn|pnpm|npx|git) )\bstart(?:\s+(?:"[^"]*"|'[^']*'))?(?:\s+\/(?:b|min)\b)?\s+[^\s]|\bStart-Process\b|\bStart-Job\b|\bnohup\b|\bsetsid\b|(?<!&)&\s*(?:#.*)?$|\bschtasks\s+\/create\b|\bwmic\s+process\s+call\s+create\b|\bdetached\b/i;
+const ALLOW_TAG_RE = /\[watch-allow:[^\]]*\]/;
+/** Whether a shell command launches a process that outlives the tool call. */
+export const detachedLaunch = (command: string): boolean => DETACHED_RE.test(command);
+/** The gate: a detached launch needs an armed watch of this session, or the explicit exception tag. A pre-launch check. */
+export function watchGateDecision(command: string, armed: number, enabled: boolean): { block: boolean; reason: string } {
+	if (!enabled || !detachedLaunch(command) || ALLOW_TAG_RE.test(command) || armed > 0) return { block: false, reason: "" };
+	const head = command.trim().split("\n")[0].slice(0, 160);
+	return { block: true, reason: `resilience: detached-запуск без сторожа — команда запускает процесс, который переживёт вызов:\n\n${head}\n\nЗарегистрируй сторож инструментом watch (action add: --log <путь> --grep <регекс> | --file <путь> | --pid <n>; until; message — что делать при пробуждении) и повтори запуск: сторож разбудит сессию по событию, тишине или дедлайну, с фактами. Исключение — тег [watch-allow: причина] в команде.` };
+}
+
+// ---- Silence inside a turn: reported, never interrupted ----------------------------------------------------------------------
+export interface RunningCall {
+	toolCallId: string;
+	toolName: string;
+	startedAt: number;
+	lastUpdateAt: number;
+	reported?: boolean;
+}
+/** Running calls with no update for the declared minutes, each reported once; the call itself is left alone. */
+export function silentCalls(running: Map<string, RunningCall>, now: number, silentMin: number): RunningCall[] {
+	const found: RunningCall[] = [];
+	for (const call of running.values()) {
+		if (call.reported || now - call.lastUpdateAt < silentMin * 60_000) continue;
+		call.reported = true;
+		found.push(call);
+	}
+	return found;
+}
+
+// ---- One watch, two consumers: the pi-subagents background-work registry, so bg_wait waits on the same watch ---------------------
+export const BACKGROUND_WORK_KEY = "pi-subagents.background-work.v1";
+/** Registers the armed watches as background work of their session; `reconcile` ticks, so bg_wait's poll evaluates the watches too. */
+export function registerBackgroundWork(service: ReturnType<typeof createWatchService>, name = "resilience-watch"): () => void {
+	// pi-subagents creates its registry lazily (at its first provider); the documented shape is created here when absent —
+	// its `registry()` accepts an existing object of version 1 with a Map of providers.
+	const key = Symbol.for(BACKGROUND_WORK_KEY);
+	const globals = globalThis as Record<symbol, { version?: number; providers?: Map<string, unknown> } | undefined>;
+	let registry = globals[key];
+	if (!registry || registry.version !== 1 || !(registry.providers instanceof Map)) {
+		if (registry !== undefined) return () => {}; // a future protocol: stay out
+		registry = { version: 1, providers: new Map() };
+		globals[key] = registry;
+	}
+	const provider = {
+		name,
+		listActiveWork: (ctx?: { sessionId?: string; sessionIds?: readonly string[] }) => service.list().filter((w) => w.state === "armed" && !!ctx?.sessionId && (w.session === ctx.sessionId || (ctx.sessionIds ?? []).includes(w.session))).map((w) => ({ id: w.id, sessionId: w.session })),
+		reconcile: () => { service.tick(); },
+	};
+	const reg = registry as { providers: Map<string, unknown> };
+	reg.providers.set(name, provider);
+	return () => { if (reg.providers.get(name) === provider) reg.providers.delete(name); };
+}

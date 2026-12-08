@@ -21,7 +21,7 @@ writeFileSync(tsconfig, JSON.stringify({ extends: join(extensionsDir, "tsconfig.
 execFileSync(process.execPath, [TSC, "-p", tsconfig], { stdio: ["ignore", "pipe", "pipe"] });
 const built = join(dirname(join(outDir, relative(driveRoot, source))), "watch.js");
 const mod = await import(pathToFileURL(built).href);
-const { createWatchService, evaluate, parseUntil, wakeMessage } = mod;
+const { createWatchService, evaluate, parseUntil, wakeMessage, detachedLaunch, watchGateDecision, silentCalls, registerBackgroundWork, BACKGROUND_WORK_KEY } = mod;
 
 let passed = 0;
 const assert = (cond, message) => {
@@ -140,6 +140,46 @@ const k2 = killer.add({ pid: aliveB.pid, until: Date.now() + 300, message: "y", 
 await new Promise((r) => setTimeout(r, 600));
 killer.tick();
 assert(killed === aliveB.pid, "kill: only a watch that asked for it terminates its PID, at the deadline");
+
+// the gate on detached launches: the command classes, the armed watch, the tag, the switch
+const detached = ["start /b train.exe", 'start "" app.exe', "cmd /c start /min x.bat", "python train.py &", "nohup python dump.py > dump.log 2>&1 &", "Start-Process -FilePath trainer.ps1", "schtasks /create /tn t /tr x", "node -e \"spawn('x', { detached: true }).unref()\"", "python dump.py &  # [watch-allow: cheap dump]"];
+const attached = ["npm start", "npm start dev", "python train.py && echo done", "cd /f/x && ls", "echo started", "tasklist | findstr train", "git status", "python train.py"];
+assert(detached.every(detachedLaunch) && !attached.some(detachedLaunch), "detachedLaunch: the nine detached forms yes, the eight attached ones no");
+const g1 = watchGateDecision("start /b train.exe", 0, true);
+assert(g1.block && /без сторожа/.test(g1.reason) && /\[watch-allow: причина\]/.test(g1.reason) && g1.reason.includes("start /b train.exe"), "gate: a detached launch without a watch is blocked with the command, the instruction and the tag");
+assert(!watchGateDecision("start /b train.exe", 1, true).block, "gate: an armed watch of the session lets the launch through");
+assert(!watchGateDecision("start /b train.exe # [watch-allow: cheap dump]", 0, true).block, "gate: the exception tag lets it through");
+assert(!watchGateDecision("start /b train.exe", 0, false).block && !watchGateDecision("ls", 0, true).block, "gate: the switch disables it; an attached command is never gated");
+
+// silence inside a turn: reported once after the minutes, never interrupted (the call stays in the map)
+const running = new Map([["c1", { toolCallId: "c1", toolName: "bash", startedAt: now0, lastUpdateAt: now0 - 45 * 60_000 }], ["c2", { toolCallId: "c2", toolName: "read", startedAt: now0, lastUpdateAt: now0 - 5 * 60_000 }], ["c3", { toolCallId: "c3", toolName: "lsp_callers", startedAt: now0, lastUpdateAt: now0 - 70 * 60_000 }]]);
+const silent = silentCalls(running, now0, 30);
+assert(silent.length === 2 && silent.every((c) => c.reported) && running.size === 3 && !silent.some((c) => c.toolCallId === "c2"), "silentCalls: the two calls silent past 30 minutes, each marked once; the fresh one not; nothing removed");
+assert(silentCalls(running, now0, 30).length === 0, "silentCalls: a reported call is not reported again");
+
+// one watch, two consumers: the background-work registry of pi-subagents (simulated here with its documented shape)
+const registry = { version: 1, providers: new Map() };
+globalThis[Symbol.for(BACKGROUND_WORK_KEY)] = registry;
+const pvc = createWatchService({ file: join(dir, "watches-provider.json"), session: () => "sess-P", cwd: () => dir, pollMs: 1000, onWake: () => {}, onLog: () => {} });
+const dispose = registerBackgroundWork(pvc);
+const provider = registry.providers.get("resilience-watch");
+assert(provider && typeof provider.listActiveWork === "function" && typeof provider.reconcile === "function", "provider: registered in the pi-subagents registry with listActiveWork and reconcile");
+const pw1 = pvc.add({ log: "provider.log", grep: "DONE", until: Date.now() + 60_000, message: "p" });
+createWatchService({ file: join(dir, "watches-provider.json"), session: () => "sess-Q", cwd: () => dir, pollMs: 1000, onWake: () => {}, onLog: () => {} }).add({ file: "other-session", until: Date.now() + 60_000, message: "not listed for sess-P" });
+const listed = provider.listActiveWork({ sessionId: "sess-P", sessionIds: ["sess-P"], nowMs: Date.now() });
+assert(listed.length === 1 && listed[0].id === pw1.id && listed[0].sessionId === "sess-P", "provider: lists the session's armed watches only, by id and session");
+writeFileSync(join(dir, "provider.log"), "DONE\n");
+provider.reconcile();
+assert(pvc.list().find((w) => w.id === pw1.id)?.state === "fired" && provider.listActiveWork({ sessionId: "sess-P", sessionIds: ["sess-P"], nowMs: Date.now() }).length === 0, "provider: reconcile ticks the service, a fired watch leaves the list bg_wait waits on");
+dispose();
+assert(!registry.providers.has("resilience-watch"), "provider: the disposer removes exactly its registration");
+delete globalThis[Symbol.for(BACKGROUND_WORK_KEY)];
+const late = registerBackgroundWork(pvc);
+assert(registry.providers.get("resilience-watch") === undefined && globalThis[Symbol.for(BACKGROUND_WORK_KEY)]?.version === 1 && globalThis[Symbol.for(BACKGROUND_WORK_KEY)]?.providers?.get("resilience-watch")?.name === "resilience-watch", "provider: without a pi-subagents registry one is created in its documented shape and the watches are registered");
+globalThis[Symbol.for(BACKGROUND_WORK_KEY)] = { version: 2, providers: new Map() };
+assert(typeof registerBackgroundWork(pvc) === "function" && globalThis[Symbol.for(BACKGROUND_WORK_KEY)].providers.size === 0, "provider: a future protocol version is left alone");
+late();
+
 aliveA.kill(); aliveB.kill();
 rmSync(outDir, { recursive: true, force: true });
 rmSync(dir, { recursive: true, force: true });

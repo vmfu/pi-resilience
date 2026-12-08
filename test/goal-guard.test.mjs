@@ -325,6 +325,22 @@ assert(appendCriticDraft(draftRepo, []) === null, "critic draft: no findings, no
 rmSync(draftRepo, { recursive: true, force: true });
 rmSync(rootRepo, { recursive: true, force: true });
 rmSync(plain, { recursive: true, force: true });
+
+// The watch gate through the registered tool_call handler: a detached launch without a watch of this session is blocked; a registered watch or the tag lets it through
+{
+	const toolCall = handlers.tool_call?.[0];
+	assert(typeof toolCall === "function", "tool_call handler registered");
+	const before = calls.length;
+	const blocked = await toolCall({ toolName: "bash", input: { command: "start /b train.exe > train.log" } }, ctx);
+	assert(blocked?.block === true && /без сторожа/.test(blocked.reason) && announced.some((a) => /Запор на запуск без сторожа/.test(a.text)), "watch gate: a detached launch is blocked and announced");
+	writeFileSync(join(testAgentDir, "watches.json"), JSON.stringify([{ id: "w1", session: "s1", cwd: testAgentDir, addedAt: Date.now(), log: "train.log", grep: "DONE|FAIL", until: Date.now() + 60_000, stallMin: 30, message: "chain", state: "armed" }]), "utf-8");
+	assert(!(await toolCall({ toolName: "bash", input: { command: "start /b train.exe > train.log" } }, ctx))?.block, "watch gate: an armed watch of this session lets the launch through");
+	rmSync(join(testAgentDir, "watches.json"), { force: true });
+	assert(!(await toolCall({ toolName: "bash", input: { command: "start /b dump.exe # [watch-allow: cheap dump]" } }, ctx))?.block, "watch gate: the exception tag lets it through");
+	assert(!(await toolCall({ toolName: "bash", input: { command: "npm start" } }, ctx))?.block, "watch gate: an attached command passes");
+	assert(calls.length === before, "watch gate: nothing is sent while gating");
+}
+
 console.log(`elapsed ${Math.round((Date.now() - started) / 1000)} s`);
 console.log("resilience.log:", readFileSync(join(testAgentDir, "resilience.log"), "utf-8").trim().split("\n").map((l) => l.slice(24)).join(" | "));
 rmSync(outDir, { recursive: true, force: true });

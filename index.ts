@@ -17,7 +17,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
-import { createWatchService, fmtUntil, parseUntil } from "./watch.js";
+import { createWatchService, fmtUntil, parseUntil, registerBackgroundWork, silentCalls, watchGateDecision, type RunningCall } from "./watch.js";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 interface CrashRecord {
@@ -63,6 +63,8 @@ interface State {
 	criticEnabled?: boolean;
 	/** The steering gates — `git commit` and `goal_complete`; undefined means enabled. */
 	steeringGate?: boolean;
+	/** The gate on detached launches without a watch; undefined means enabled. */
+	watchGate?: boolean;
 }
 
 interface LoadIssues {
@@ -163,6 +165,8 @@ export const LADDER: number[] = [1 / 15, 3 / 15, 8 / 15, 1].map((k) => Math.max(
 export const LIMIT_STEP_MS = Math.max(RETRY_MS < 1000 ? 50 : 1000, Math.round(RETRY_MS * 4 / 3));
 /** How often the watch poller reads the registry and the watched sources; no model calls. */
 export const WATCH_POLL_MS = Number(process.env.PI_WATCH_POLL_MS) || 30_000;
+/** A tool call with no update for this many minutes is reported once and never interrupted. */
+export const SILENT_MINUTES = Number(process.env.PI_SILENCE_MINUTES) || 60;
 const fmtPeriod = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} мин` : ms < 1000 ? `${ms} мс` : `${Math.round(ms / 1000)} с`);
 // ---- Critic: one bounded review before a goal closes ---------------------------------------------------------------------------
 export interface CriticFinding {
@@ -481,9 +485,9 @@ const logLine = (text: string): void => {
 };
 
 /** What the voice says about a blocked gate: the first lines of the reason, without the agent-facing instructions. */
-export function gateSpeech(kind: "commit" | "goal_complete", reason: string): string {
+export function gateSpeech(kind: "commit" | "goal_complete" | "watch", reason: string): string {
 	const head = reason.split(NL).filter((l) => l.trim() && !/^Two ways out/.test(l)).slice(0, 3).map((l) => l.replace(/^-\s+/, "").replace(/^resilience: /, "").replace(/\.(?: Fix them| Call the `critic`).*$/, "."));
-	return [kind === "commit" ? "Запор на коммит сработал." : "Запор на завершение цели сработал.", ...head].join(" ").slice(0, 400);
+	return [kind === "commit" ? "Запор на коммит сработал." : kind === "watch" ? "Запор на запуск без сторожа сработал." : "Запор на завершение цели сработал.", ...head].join(" ").slice(0, 400);
 }
 /** What the voice says about a verdict: the verdict line and up to three findings. */
 export function verdictSpeech(text: string): string {
@@ -543,7 +547,27 @@ export default function (pi: ExtensionAPI): void {
 			notify(currentCtx, `Сторож: ${firings.map((f) => `${f.watch.id} — ${f.reason}`).join(", ")}`, "warning");
 		},
 	});
-	pi.on("session_shutdown", () => watchService.stop());
+	let disposeBackgroundWork: (() => void) | undefined;
+	pi.on("session_shutdown", () => { watchService.stop(); disposeBackgroundWork?.(); disposeBackgroundWork = undefined; if (silenceTimer) clearInterval(silenceTimer); silenceTimer = undefined; });
+	// One watch, two consumers: the armed watches are background work of their session, so `bg_wait` inside a turn waits on the same watch.
+	// Silence inside a turn: a tool call with no update for SILENT_MINUTES is reported once and never interrupted — a long legitimate job must not be cut.
+	const running = new Map<string, RunningCall>();
+	let silenceTimer: NodeJS.Timeout | undefined;
+	pi.on("tool_execution_start", (event: { toolCallId?: string; toolName?: string }) => {
+		if (event.toolCallId) running.set(event.toolCallId, { toolCallId: event.toolCallId, toolName: event.toolName ?? "?", startedAt: Date.now(), lastUpdateAt: Date.now() });
+	});
+	pi.on("tool_execution_update", (event: { toolCallId?: string }) => { const call = event.toolCallId ? running.get(event.toolCallId) : undefined; if (call) call.lastUpdateAt = Date.now(); });
+	pi.on("tool_execution_end", (event: { toolCallId?: string }) => { if (event.toolCallId) running.delete(event.toolCallId); });
+	const reportSilence = (): void => {
+		for (const call of silentCalls(running, Date.now(), SILENT_MINUTES)) {
+			const minutes = Math.round((Date.now() - call.lastUpdateAt) / 60_000);
+			logLine(`silence: ${call.toolName} ${call.toolCallId} silent for ${minutes} min (reported, not interrupted)`);
+			try {
+				pi.sendMessage({ customType: "silence", content: `**Инструмент \`${call.toolName}\` молчит ${minutes} мин** — вызов идёт, обновлений нет. Он не прерван: длинная законная работа не режется. Если это зависание — прерви сам и разберись.`, display: true, details: { toolCallId: call.toolCallId, minutes } }, { triggerTurn: false, deliverAs: "nextTurn" });
+			} catch { /* stale pi object */ }
+			notify(currentCtx, `Инструмент ${call.toolName} молчит ${minutes} мин — доложено, не прервано`, "warning");
+		}
+	};
 	const watchSummary = (w: ReturnType<typeof watchService.list>[number]): string => `${w.id} ${w.state}${w.reason ? ` (${w.reason})` : ""} · ${w.log ? `лог ${w.log}${w.grep ? ` /${w.grep}/` : ""}` : w.file ? `файл ${w.file}` : `PID ${w.pid}`} · до ${fmtUntil(w.until)} · stall ${w.stallMin} мин · ${w.session.slice(0, 8)} · ${w.message.slice(0, 80)}`;
 	const WATCH_USAGE = "watch add: --log <path> --grep <regex> | --file <path> | --pid <n>; until (ISO, HH:MM or +90m) and message are required; stall (minutes, default 30); kill only by decision. Actions: add, list, cancel <id>, extend <id> --until <time>.";
 
@@ -569,6 +593,10 @@ export default function (pi: ExtensionAPI): void {
 		currentCtx = ctx;
 		// the watch poller: reads watches.json every tick, so a registry written before a crash is armed again here
 		watchService.start();
+		disposeBackgroundWork?.();
+		disposeBackgroundWork = registerBackgroundWork(watchService);
+		if (silenceTimer) clearInterval(silenceTimer);
+		silenceTimer = setInterval(() => { try { reportSilence(); } catch { /* best effort */ } }, Math.min(WATCH_POLL_MS, 30_000));
 		// Reminders (`/resilience remind <YYYY-MM-DD> <text>`): due ones are shown once, without starting a turn.
 		try {
 			const reminders = readJson<Reminder[]>(remindersFile(), []);
@@ -930,7 +958,16 @@ export default function (pi: ExtensionAPI): void {
 		if (event.toolName === "bash") {
 			// the commit gate: every `git commit` of the command in its own directory; a directory with a steering root runs steering_check first
 			const command = event.input?.command;
-			if (typeof command !== "string" || !COMMIT_RE.test(command)) return undefined;
+			if (typeof command !== "string") return undefined;
+			// the watch gate: a detached launch needs an armed watch of this session, or the explicit exception tag
+			const armed = watchService.list().filter((w) => w.state === "armed" && w.session === sessionId(ctx)).length;
+			const gateW = watchGateDecision(command, armed, state.watchGate !== false);
+			if (gateW.block) {
+				logLine("watch gate: detached launch blocked");
+				pi.events.emit("pi-voice/announce", { kind: "block", text: gateSpeech("watch", gateW.reason) });
+				return { block: true, reason: gateW.reason };
+			}
+			if (!COMMIT_RE.test(command)) return undefined;
 			const dirs = commitDirectories(command, ctx.cwd).filter(hasSteeringRoot);
 			if (!dirs.length) return undefined;
 			for (const dir of dirs) {
@@ -1012,6 +1049,12 @@ export default function (pi: ExtensionAPI): void {
 			}
 			const all = watchService.list();
 			notify(ctx, all.length ? all.map(watchSummary).join("\n") : "resilience: сторожей нет; агент регистрирует их инструментом watch");
+			return;
+		}
+		if (args.trim() === "watch-gate off" || args.trim() === "watch-gate on") {
+			state = { ...state, watchGate: args.trim() === "watch-gate on" };
+			writeState(state);
+			notify(ctx, `resilience: запор на запуск без сторожа ${state.watchGate ? "ВКЛ" : "ВЫКЛ"}`);
 			return;
 		}
 		if (args.trim() === "steering off" || args.trim() === "steering on") {
