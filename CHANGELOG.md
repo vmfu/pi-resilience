@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.11 - 2026-12-08
+
+Prompt diet, duplicate rules: every `promptGuidelines` bullet that repeated a section or the work system removed (one rule, one home) — the critic gate rule lives in the work system and the tool description; the reload rule in the work system.
+
 ## 0.2.10 - 2026-12-08
 
 Prompt diet (fixed per-request overhead of the harness, measured by pi-setup scripts/prompt-size.mjs): `critic` and `reload` descriptions to two sentences.

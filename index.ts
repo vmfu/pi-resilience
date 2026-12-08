@@ -810,7 +810,6 @@ export default function (pi: ExtensionAPI): void {
 		label: "Critic",
 		description: "One bounded review of the plan and its evidence by the critic subagent before goal_complete; pass the agent's test results to analyse; followUp for a delta review after a not_ok.",
 		promptSnippet: "Bounded plan review before goal_complete",
-		promptGuidelines: ["Call critic before goal_complete: the gate stays shut without a fresh ok verdict; fix what it finds, call it once more, and if the same finding repeats call goal_wait with the question for the operator."],
 		parameters: Type.Object({ report: Type.Optional(Type.String({ description: "The agent's final report to review alongside the plan" })), testResults: Type.Optional(Type.String({ description: "The latest test outputs (summaries with counts); the critic analyses them instead of" })), followUp: Type.Optional(Type.Boolean({ description: "A delta review after a not_ok: verify the previous findings against the current state," })), force: Type.Optional(Type.Boolean({ description: "Run even after three not_ok verdicts in a row — only by the operator's decision" })) }),
 		async execute(_id, raw, signal, _onUpdate, ctx) {
 			if (state.criticEnabled === false) return { content: [{ type: "text", text: "critic is switched off; /resilience critic on enables it" }], details: {}, terminate: false };
@@ -883,7 +882,6 @@ export default function (pi: ExtensionAPI): void {
 		label: "Reload",
 		description: "Reload extensions, skills, prompts and context files after this response ends; call it last in a turn that changed extension code on disk.",
 		promptSnippet: "Self-service /reload after this turn (extensions, skills, prompts, context files)",
-		promptGuidelines: ["Use reload once a turn has shipped an extension change and the live schema lags behind the code on disk; the reload happens after the agent settles, so finish the turn right after calling it."],
 		parameters: Type.Object({}),
 		async execute() {
 			if (state.reloadEnabled === false) return { content: [{ type: "text", text: "reload is switched off; /resilience reload on enables it" }], details: {}, terminate: false };
