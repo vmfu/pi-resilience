@@ -703,13 +703,35 @@ export default function (pi: ExtensionAPI): void {
 		state = { ...state, pendingGuard: guard };
 		writeState(state);
 	};
+	// The resume and the guard are session-scoped timers. /reload, a session switch and a fork emit `session_shutdown` for the old
+	// extension instance and `session_start` for the new one, which re-arms both from the persisted state. The old instance's timer
+	// must not survive that boundary: on 2026-12-11 23:47Z a guard left behind by the pre-reload instance fired, its callback read
+	// `currentCtx.sessionManager` of a stale ctx, the runner threw inside a setTimeout callback and pi crashed (supervisor reopen).
+	// Belt and braces: the shutdown clears both timers, and a timer that still fires reads the branch through a guard.
+	pi.on("session_shutdown", () => {
+		clearResumeTimer();
+		clearGuardTimer();
+		currentCtx = null;
+		lastSettledCtx = null;
+	});
+	/** The branch of the live session, or null when the context is gone (after shutdown or reload): the caller stops, it does not reschedule. */
+	const liveBranch = (): ReadonlyArray<Record<string, unknown>> | null => {
+		if (!currentCtx) return [];
+		try {
+			return currentCtx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>;
+		} catch (error) {
+			logLine(`timers: the session context is gone after shutdown/reload (${String(error).slice(0, 120)}); this instance stops its timers`);
+			return null;
+		}
+	};
 	const scheduleGuard = (guard: Guard): void => {
 		clearGuardTimer();
 		persistGuard(guard);
 		const wait = Math.min(Math.max(1000, guard.at - Date.now()), 2 ** 31 - 1); // a far-future provider hint must not overflow the 32-bit timer
 		guardTimer = setTimeout(() => {
 			guardTimer = null;
-			const entries = currentCtx ? (currentCtx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>) : [];
+			const entries = liveBranch();
+			if (entries === null) return;
 			const current = lastGoalState(entries);
 			if (!current || current.updatedAt !== guard.updatedAt || current.status === "complete") {
 				logLine(`goal guard: the goal moved on (${current?.status ?? "none"}), nothing to do`);

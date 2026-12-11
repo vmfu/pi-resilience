@@ -364,6 +364,33 @@ rmSync(plain, { recursive: true, force: true });
 	assert(calls.length === before, "watch gate: nothing is sent while gating");
 }
 
+// Shutdown cleans the session-scoped timers (the reload crash of 2026-12-11 23:47Z: a guard left by the pre-reload instance fired, read a stale ctx, took pi down)
+{
+	// Case A: the old instance's context goes stale while its guard is still armed and no shutdown reached it: the timer that fires
+	// reads the branch through the guard, logs and stops; nothing is sent and the process stays up.
+	calls.length = 0;
+	await fire("agent_end", transient(), ctx);
+	branch = [{ type: "custom", customType: "goal-state", data: { goal: { status: "usage_limited", updatedAt: 200 } } }];
+	await fire("agent_settled", { aborted: false }, ctx);
+	assert(stateNow().pendingGuard?.updatedAt === 200, "stale ctx: the guard is armed");
+	const liveGetBranch = ctx.sessionManager.getBranch;
+	ctx.sessionManager.getBranch = () => { throw new Error("This extension ctx is stale after session replacement or reload."); };
+	await sleep(1500);
+	ctx.sessionManager.getBranch = liveGetBranch;
+	assert(!calls.some((c) => c[0] === "sendUserMessage"), "stale ctx: a timer that fires on a stale context sends no /goal resume");
+	assert(/этот экземпляр|this instance stops|the session context is gone/.test(readFileSync(join(testAgentDir, "resilience.log"), "utf-8")), "stale ctx: the stop is logged");
+	// Case B: `session_shutdown` (reload, switch, fork) cancels the timers: armed right before, nothing fires after it.
+	await fire("agent_end", transient(), ctx);
+	await fire("agent_settled", { aborted: false }, ctx);
+	assert(stateNow().pendingGuard, "shutdown: the guard is re-armed");
+	await fire("session_shutdown", { reason: "reload" }, ctx);
+	ctx.sessionManager.getBranch = () => { throw new Error("This extension ctx is stale after session replacement or reload."); };
+	calls.length = 0;
+	await sleep(1500);
+	ctx.sessionManager.getBranch = liveGetBranch;
+	assert(!calls.some((c) => c[0] === "sendUserMessage" || c[0] === "sendMessage"), "shutdown: the guard and the resume of the old instance are cancelled");
+}
+
 console.log(`elapsed ${Math.round((Date.now() - started) / 1000)} s`);
 console.log("resilience.log:", readFileSync(join(testAgentDir, "resilience.log"), "utf-8").trim().split("\n").map((l) => l.slice(24)).join(" | "));
 rmSync(outDir, { recursive: true, force: true });

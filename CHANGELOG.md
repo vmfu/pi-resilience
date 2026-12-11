@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.5 - 2026-12-12
+
+- Session-scoped timers end at `session_shutdown`: the goal guard and the resume of the old extension instance are cancelled on /reload, a session switch and a fork; the new instance re-arms both from the persisted state, as before. The live crash of 2026-12-11 23:47Z: a guard left behind by the pre-reload instance fired, its callback read `sessionManager` of a stale ctx, the runner threw inside a setTimeout callback and pi crashed (the supervisor reopened the session). Belt and braces: a timer that still fires reads the branch through a guard, logs and stops instead of rescheduling.
+- Tests: the stale-context case (a timer fires on a context the runner has invalidated) and the shutdown case (`session_shutdown` cancels the armed timers) in `goal-guard.test.mjs`; without the fix the test process dies with the production error.
+
 ## 0.3.4 - 2026-12-08
 
 - The grep matches only what the log gained after the registration (`sizeAtAdd` slices the tail): a marker left by an earlier run of the chain no longer fires the watch on its first tick — the live case of 2026-12-08, two stale wakes on an old `W25_FAIL` line. A file rewritten smaller than at registration is read as all new.
