@@ -367,8 +367,18 @@ function runGit(cwd: string, args: string[]): string | null {
 		return null;
 	}
 }
+/** A plan named by a relative path in the objective is resolved against the session's directory when the file is there. */
+export function resolvePlanPath(objective: string, planPath: string | null, cwd: string): string | null {
+	if (planPath) return planPath;
+	const rel = /(?:^|[\s`"'(])([^\s`"'()]+?[.]md)(?=$|[\s`"')])/i.exec(objective);
+	if (!rel) return null;
+	const candidate = resolve(cwd, rel[1]);
+	return existsSync(candidate) ? candidate : null;
+}
 const currentStamp = (ctx: ExtensionContext): { stamp: string; head: string | null; objective: string; planPath: string | null; planText: string | null; repo: string } => {
-	const { objective, planPath } = goalContext(ctx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>);
+	const goal = goalContext(ctx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>);
+	const objective = goal.objective;
+	const planPath = resolvePlanPath(objective, goal.planPath, ctx.cwd);
 	const planText = planPath && existsSync(planPath) ? readFileSync(planPath, "utf-8") : null;
 	const repo = planPath ? runGit(dirname(planPath), ["rev-parse", "--show-toplevel"]) ?? dirname(planPath) : ctx.cwd;
 	const head = runGit(repo, ["rev-parse", "HEAD"]);

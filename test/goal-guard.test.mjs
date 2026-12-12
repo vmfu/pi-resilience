@@ -211,6 +211,11 @@ await fire("agent_settled", { aborted: false }, ctx);
 assert(!calls.some((c) => c[0] === "sendUserMessage"), "queued command: nothing is sent twice");
 // The critic gate: goal_complete stays shut without a fresh ok verdict for the plan state.
 const { criticGate, criticStamp, parseCritic, goalContext } = mod;
+const { resolvePlanPath } = mod;
+const ctxTemp = mkdtempSync(join(tmpdir(), "plan-path-"));
+mkdirSync(join(ctxTemp, "docs"), { recursive: true });
+writeFileSync(join(ctxTemp, "docs", "plan.md"), "# plan");
+assert(resolvePlanPath("Execute the plan docs/plan.md", null, ctxTemp) === join(ctxTemp, "docs", "plan.md") && resolvePlanPath("Execute the plan docs/missing.md", null, ctxTemp) === null && resolvePlanPath("Execute the plan _ru_draft/Draft_Qwen4-35B-A3B/PLAN-DRAFT-V3.md", null, ctxTemp) === null && resolvePlanPath("x", "F:/abs/plan.md", ctxTemp) === "F:/abs/plan.md", "plan path: a relative plan in the objective resolves against the session directory when it exists there; a missing one stays null; an absolute one passes");
 const NLx = String.fromCharCode(10);
 const stamp = criticStamp("/goal do X", "plan text", "head1");
 assert(criticGate(null, stamp, true).block && /no critic verdict/.test(criticGate(null, stamp, true).reason), "gate: blocks without a verdict");

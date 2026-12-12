@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.7 - 2026-12-12
+
+- A plan named by a relative path in the objective (`Execute the plan _ru_draft/…/PLAN.md`) resolves against the session's directory when the file is there, so the plan's text is part of the critic stamp again; before, such a goal's stamp covered only the objective and HEAD, and an uncommitted plan edit was invisible to the gate (119 assertions).
+
 ## 0.3.6 - 2026-12-12
 
 - The critic gate names what moved: the verdict records the HEAD it was given for, and a stale verdict's reason says which HEAD it was for and which the repository is at now, with the order - commit first, the critic in a call of its own, then goal_complete. The live case of 2026-12-12: a commit and the critic in one codemode call, one second apart - the critic's stamp was taken before the commit landed, its ok two minutes later was stale, and the gate said only "the plan or the repository changed".
