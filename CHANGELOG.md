@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.8 - 2026-12-12
+
+- `parseCritic`: a line `FINDING|none|…` or `FINDING|ok|…` is the reviewer saying nothing remains - a note, not a finding. The live case of 2026-12-12: a delta review opened with `FINDING|none|both previous findings verified fixed` and closed with `VERDICT|ok`; the parser turned it into not_ok, streak 2, and the completion gate stayed shut. The follow-up task and the critic's protocol now say: when nothing remains, write no FINDING line at all.
+
 ## 0.3.7 - 2026-12-12
 
 - A plan named by a relative path in the objective (`Execute the plan _ru_draft/…/PLAN.md`) resolves against the session's directory when the file is there, so the plan's text is part of the critic stamp again; before, such a goal's stamp covered only the objective and HEAD, and an uncommitted plan edit was invisible to the gate (119 assertions).

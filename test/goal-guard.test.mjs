@@ -232,6 +232,13 @@ const parsed = parseCritic("FINDING|overclaim|said 15/15, the table shows 14|fix
 assert(parsed.verdict === "not_ok" && parsed.findings.length === 1, "protocol: findings force not_ok even with VERDICT ok");
 assert(parseCritic("all good" + NLx + "VERDICT|ok").verdict === "ok", "protocol: plain ok");
 assert(parseCritic("could not check H2 live" + NLx + "VERDICT|ok").notes[0] === "could not check H2 live", "protocol: the critic notes pass through");
+const noneOk = parseCritic("FINDING|none|both previous findings verified fixed" + NLx + "STEERING|clean" + NLx + "VERDICT|ok");
+assert(noneOk.verdict === "ok" && noneOk.findings.length === 0 && noneOk.notes.some((n) => n.startsWith("FINDING|none|")), "protocol: FINDING|none| is a note, not a finding — the ok stands");
+const okOk = parseCritic("FINDING|OK|nothing left" + NLx + "VERDICT|ok");
+assert(okOk.verdict === "ok" && okOk.findings.length === 0, "protocol: FINDING|ok| is a note too, whatever the case");
+const realOk = parseCritic("FINDING|overclaim|the plan says 3" + NLx + "VERDICT|ok");
+assert(realOk.verdict === "not_ok" && realOk.findings.length === 1, "protocol: a real finding still turns an ok into a not_ok");
+assert(/no FINDING[|] line at all/.test(mod.followUpTask({ planPath: null, objective: "o", repo: "r", log: "l", findings: [], report: "" })), "follow-up task: says not to write a FINDING line when nothing remains");
 assert(parseCritic("SONIC|the metric|wc -l test/x.js|43 lines" + NLx + "VERDICT|ok").notes[0].startsWith("SONIC|"), "protocol: the sonic test line passes through as a note");
 const { criticTask, CRITIC_TEST_RULES } = mod;
 const taskWith = criticTask({ planPath: "F:/x/plan.md", objective: "/goal do X", repo: "F:/x", log: "abc one", report: "done", testResults: "steering.test: 43 ok; split.test: 18 ok" });

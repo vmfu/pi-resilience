@@ -354,7 +354,9 @@ export function parseCritic(text: string): { verdict: "ok" | "not_ok"; findings:
 	let verdict: "ok" | "not_ok" = "not_ok";
 	for (const line of text.split(NL)) {
 		const f = /^FINDING[|]([^|]+)[|](.+)$/.exec(line.trim());
-		if (f) findings.push({ kind: f[1].trim(), text: f[2].trim() });
+		// `FINDING|none|…` (and `FINDING|ok|…`) is the reviewer saying nothing remains — a note, not a finding; the live case of 2026-12-12 turned an ok into a not_ok
+		if (f && /^(none|ok)$/i.test(f[1].trim())) notes.push(line.trim());
+		else if (f) findings.push({ kind: f[1].trim(), text: f[2].trim() });
 		if (/^VERDICT[|]ok\b/.test(line.trim())) verdict = "ok";
 		else if (line.trim() && !f) notes.push(line.trim());
 	}
@@ -389,6 +391,7 @@ export function followUpTask(input: { planPath: string | null; objective: string
 	const held = (input.previousText ?? "").split(NL).filter((l) => /^- critic: (held|NOT_CHECKED)/.test(l)).map((l) => l.slice(9)).join(NL);
 	return [
 		"Follow-up review of a plan after a not_ok verdict.",
+		"When no finding remains, write no FINDING| line at all — say it in plain text or in SONIC|; a line of the form FINDING|none|... is read as a finding by the gate's parser.",
 		`Plan: ${input.planPath ?? "(no plan file)"}`,
 		`Objective: ${input.objective}`,
 		`Repository: ${input.repo}`,
