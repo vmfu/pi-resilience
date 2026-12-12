@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.6 - 2026-12-12
+
+- The critic gate names what moved: the verdict records the HEAD it was given for, and a stale verdict's reason says which HEAD it was for and which the repository is at now, with the order - commit first, the critic in a call of its own, then goal_complete. The live case of 2026-12-12: a commit and the critic in one codemode call, one second apart - the critic's stamp was taken before the commit landed, its ok two minutes later was stale, and the gate said only "the plan or the repository changed".
+- The critic tool re-reads the state after the review: when HEAD or the plan moved during it, the result opens with that fact and both HEADs, and the log records it (118 assertions).
+
 ## 0.3.5 - 2026-12-12
 
 - Session-scoped timers end at `session_shutdown`: the goal guard and the resume of the old extension instance are cancelled on /reload, a session switch and a fork; the new instance re-arms both from the persisted state, as before. The live crash of 2026-12-11 23:47Z: a guard left behind by the pre-reload instance fired, its callback read `sessionManager` of a stale ctx, the runner threw inside a setTimeout callback and pi crashed (the supervisor reopened the session). Belt and braces: a timer that still fires reads the branch through a guard, logs and stops instead of rescheduling.

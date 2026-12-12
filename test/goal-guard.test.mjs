@@ -219,6 +219,9 @@ const notOk = { stamp, verdict: "not_ok", findings: [{ kind: "overclaim", text: 
 assert(criticGate(notOk, stamp, true).block && !/goal_wait/.test(criticGate(notOk, stamp, true).reason), "gate: not_ok blocks without asking the operator yet");
 assert(/goal_wait/.test(criticGate({ ...notOk, runs: 2 }, stamp, true).reason), "gate: a repeated finding asks the operator");
 assert(!criticGate({ stamp, verdict: "ok", findings: [], runs: 1, ts: "" }, stamp, true).block, "gate: a fresh ok passes");
+const staleMoved = criticGate({ stamp: "other", head: "d28e59e0000000000", verdict: "ok", findings: [], runs: 1, ts: "" }, stamp, true, "e8aa82f0000000000");
+assert(/stale/.test(staleMoved.reason) && /d28e59e/.test(staleMoved.reason) && /e8aa82f/.test(staleMoved.reason) && /in a call of its own/.test(staleMoved.reason), "gate: a stale verdict names the HEAD it was given for and the HEAD now, and the order: commit, critic in its own call, goal_complete");
+assert(/changed since it/.test(criticGate({ stamp: "other", verdict: "ok", findings: [], runs: 1, ts: "" }, stamp, true, "e8aa82f").reason), "gate: a verdict without a recorded HEAD keeps the generic stale message");
 assert(!criticGate(null, stamp, false).block, "gate: the switch disables it");
 const parsed = parseCritic("FINDING|overclaim|said 15/15, the table shows 14|fix the table" + NLx + "VERDICT|ok");
 assert(parsed.verdict === "not_ok" && parsed.findings.length === 1, "protocol: findings force not_ok even with VERDICT ok");

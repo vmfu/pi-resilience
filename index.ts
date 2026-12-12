@@ -175,6 +175,8 @@ export interface CriticFinding {
 }
 export interface CriticVerdict {
 	stamp: string;
+	/** The repository HEAD the verdict was given for; the gate names it when the verdict is stale. */
+	head?: string | null;
 	verdict: "ok" | "not_ok";
 	findings: CriticFinding[];
 	/** How many critic runs produced the same finding kinds for this stamp: the second one is a question for the operator. */
@@ -227,10 +229,10 @@ export function goalContext(entries: ReadonlyArray<Record<string, unknown>>): { 
 export function criticStamp(objective: string, planText: string | null, head: string | null): string {
 	return createHash("sha256").update(objective).update("\0").update(planText ?? "").update("\0").update(head ?? "").digest("hex").slice(0, 16);
 }
-export function criticGate(verdict: CriticVerdict | null, stamp: string, enabled: boolean): { block: boolean; reason: string } {
+export function criticGate(verdict: CriticVerdict | null, stamp: string, enabled: boolean, currentHead?: string | null): { block: boolean; reason: string } {
 	if (!enabled) return { block: false, reason: "" };
 	if (verdict && verdict.stamp === stamp && verdict.verdict === "ok") return { block: false, reason: "" };
-	const state = !verdict ? "no critic verdict yet" : verdict.stamp !== stamp ? "the critic verdict is stale: the plan or the repository changed since it" : `the critic said not_ok (${verdict.findings.map((f) => f.kind).join(", ") || "no kinds"})`;
+	const state = !verdict ? "no critic verdict yet" : verdict.stamp !== stamp ? (verdict.head !== undefined && verdict.head !== (currentHead ?? null) ? `the critic verdict is stale: it was given for HEAD ${(verdict.head ?? "?").slice(0, 7)}, the repository is at ${(currentHead ?? "?").slice(0, 7)} now — the verdict belongs to the state before that landed (a commit made in the same call as the critic, or during its review); commit first, then call the critic in a call of its own, then goal_complete` : "the critic verdict is stale: the plan or the repository changed since it") : `the critic said not_ok (${verdict.findings.map((f) => f.kind).join(", ") || "no kinds"})`;
 	const again = verdict && verdict.stamp === stamp && verdict.verdict === "not_ok" && verdict.runs >= 2;
 	return {
 		block: true,
@@ -365,11 +367,12 @@ function runGit(cwd: string, args: string[]): string | null {
 		return null;
 	}
 }
-const currentStamp = (ctx: ExtensionContext): { stamp: string; objective: string; planPath: string | null; planText: string | null; repo: string } => {
+const currentStamp = (ctx: ExtensionContext): { stamp: string; head: string | null; objective: string; planPath: string | null; planText: string | null; repo: string } => {
 	const { objective, planPath } = goalContext(ctx.sessionManager.getBranch() as unknown as ReadonlyArray<Record<string, unknown>>);
 	const planText = planPath && existsSync(planPath) ? readFileSync(planPath, "utf-8") : null;
 	const repo = planPath ? runGit(dirname(planPath), ["rev-parse", "--show-toplevel"]) ?? dirname(planPath) : ctx.cwd;
-	return { stamp: criticStamp(objective, planText, runGit(repo, ["rev-parse", "HEAD"])), objective, planPath, planText, repo };
+	const head = runGit(repo, ["rev-parse", "HEAD"]);
+	return { stamp: criticStamp(objective, planText, head), head, objective, planPath, planText, repo };
 };
 /** A follow-up review: the previous findings and what the previous run already held, against the current state; one sonic test; a small budget. */
 export function followUpTask(input: { planPath: string | null; objective: string; repo: string; log: string; findings: CriticFinding[]; report: string; previousText?: string }): string {
@@ -464,7 +467,7 @@ async function runCritic(pi: ExtensionAPI, ctx: ExtensionContext, report: string
 			}
 			const previous = readVerdict();
 			const sameKinds = previous && previous.stamp === cur.stamp && previous.verdict === "not_ok" && previous.findings.map((f) => f.kind).join(",") === parsed.findings.map((f) => f.kind).join(",");
-			const verdict: CriticVerdict = { stamp: cur.stamp, verdict: parsed.verdict, findings: parsed.findings, runs: parsed.verdict === "not_ok" && sameKinds ? previous.runs + 1 : 1, ts: new Date().toISOString(), streak: nextStreak(previous, parsed.verdict), ...(steering?.length ? { steering } : {}) };
+			const verdict: CriticVerdict = { stamp: cur.stamp, head: cur.head, verdict: parsed.verdict, findings: parsed.findings, runs: parsed.verdict === "not_ok" && sameKinds ? previous.runs + 1 : 1, ts: new Date().toISOString(), streak: nextStreak(previous, parsed.verdict), ...(steering?.length ? { steering } : {}) };
 			writeVerdict(verdict);
 			const usage = response.usage;
 			const meta = `${response.status} · ${usage?.turns ?? "?"} turns · ${usage?.toolCalls ?? "?"} tool calls · ${((usage?.input ?? 0) + (usage?.output ?? 0)).toLocaleString("en-US")} tokens · ${Math.round((Date.now() - started) / 1000)} s`;
@@ -901,8 +904,15 @@ export default function (pi: ExtensionAPI): void {
 			const cur = currentStamp(ctx);
 			const steering: NonNullable<CriticVerdict["steering"]> = [];
 			for (const repo of [...new Set([cur.repo, ctx.cwd])]) steering.push((await requestSteeringCheck(pi, repo)) ?? { repo, errors: -1, warnings: -1, unavailable: true });
-			const r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined), steering, p.testResults ?? "", !!p.followUp);
+			let r = await runCritic(pi, ctx, p.report ?? "", (text) => (text ? notify(currentCtx, text) : undefined), steering, p.testResults ?? "", !!p.followUp);
 			logLine(`critic: ${r.verdict ? `${r.verdict.verdict} run ${r.verdict.runs}` : "no verdict"}`);
+			// the state may move while the review runs (a commit in the same codemode call, or the critic's own step): the verdict belongs to the state it started on, and the result says so
+			const after = currentStamp(ctx);
+			if (r.verdict && after.stamp !== cur.stamp) {
+				logLine(`critic: the state moved during the review: HEAD ${(cur.head ?? "?").slice(0, 7)} -> ${(after.head ?? "?").slice(0, 7)}, plan ${cur.planText === after.planText ? "unchanged" : "changed"}`);
+				const note = `**Вердикт относится к прежнему состоянию**: во время обзора HEAD изменился с ${(cur.head ?? "?").slice(0, 7)} на ${(after.head ?? "?").slice(0, 7)}${cur.planText === after.planText ? "" : ", план изменён"} — commit и critic в одном вызове codemode соревнуются за HEAD. Закончи коммит, вызови critic отдельным вызовом и только затем goal_complete.`;
+				r = { ...r, text: note + NL + NL + (r.text ?? "") };
+			}
 			// heard in the critic's voice, and the findings filed as a lessons draft for the agent to edit
 			if (r.text) pi.events.emit("pi-voice/announce", { kind: "verdict", text: verdictSpeech(r.text) });
 			if (r.verdict?.findings.length) {
@@ -964,7 +974,7 @@ export default function (pi: ExtensionAPI): void {
 	pi.on("tool_call", async (event: { toolName: string; input?: Record<string, unknown> }, ctx: ExtensionContext) => {
 		if (event.toolName === "goal_complete") {
 			const cur = currentStamp(ctx);
-			const gate = criticGate(readVerdict(), cur.stamp, state.criticEnabled !== false);
+			const gate = criticGate(readVerdict(), cur.stamp, state.criticEnabled !== false, cur.head);
 			if (gate.block) {
 				logLine("critic gate: goal_complete blocked");
 				pi.events.emit("pi-voice/announce", { kind: "block", text: gateSpeech("goal_complete", gate.reason) });
